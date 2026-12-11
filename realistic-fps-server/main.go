@@ -1,7 +1,10 @@
-// 《真实火线》联机服务端:单文件、只用 Go 标准库。
+// 《真实火线》联机服务端 v2.0.0:单文件、只用 Go 标准库。
 //
 // 部署目标:Altare(Go 1.25,go run 启动),监听 0.0.0.0:$PORT(缺省 26100)。
-// 协议:WebSocket(RFC 6455 手写实现,见文件后半部分)+ JSON 文本帧。
+// 协议 v2:WebSocket(RFC 6455 手写实现,见文件后半部分)+ JSON 文本帧。
+// join 需带进服密码(服务端只存 SHA-256 哈希校验)与 mode;三个模式
+// (extraction 搜打撤 / team5v5 团队竞技 / survival 生存波次)各是一个
+// 独立房间/世界,互不干扰。同目录有 web/index.html 时静态托管网页版。
 // 坐标系:x 东、z 南,地图 x∈[-60,60]、z∈[-50,50],地面 y=0。
 // 玩家 y 为眼睛高度(约 1.7),敌人 y=0(脚底)。yaw 采用 Godot 约定:
 // yaw=0 朝 -z(北),朝向向量 = (-sin(yaw), -cos(yaw))(xz 平面)。
@@ -13,6 +16,8 @@ package main
 import (
 	"bufio"
 	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -25,6 +30,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,7 +67,46 @@ const (
 	lootRadius    = 4.0
 	maxPlayers    = 32
 	tickInterval  = 100 * time.Millisecond // 10Hz 模拟 + snapshot 广播
+
+	// v2 协议与模式
+	protocolVersion = 2
+	modeExtraction  = "extraction"
+	modeTeam5v5     = "team5v5"
+	modeSurvival    = "survival"
+
+	teamSize       = 5  // team5v5 每队人数(蓝队玩家不足由 AI 补满)
+	targetScore    = 20 // team5v5 先到此分胜利
+	aiRespawnTeam  = 5 * time.Second
+	survivalBaseHP = 80 // 第 N 波敌人血量 = survivalBaseHP + 20*N
 )
+
+// serverPasswordSHA256 进服密码的 SHA-256 哈希(十六进制小写),明文不入代码。
+// 环境变量 SERVER_PASSWORD_SHA256 可覆盖(测试注入临时密码哈希用)。
+const serverPasswordSHA256 = "02d285e211b4aba3522bc413fda4a558427c5d0fad2c63de86303bfb06bb40a6"
+
+// checkPassword 校验进服密码:SHA-256(password) 十六进制小写与期望哈希比对。
+func checkPassword(password string) bool {
+	expected := strings.ToLower(strings.TrimSpace(os.Getenv("SERVER_PASSWORD_SHA256")))
+	if expected == "" {
+		expected = serverPasswordSHA256
+	}
+	sum := sha256.Sum256([]byte(password))
+	got := fmt.Sprintf("%x", sum)
+	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
+
+// validMode 模式名是否合法;空字符串按缺省 extraction 处理(兼容旧客户端)。
+func normalizeMode(m string) (string, bool) {
+	switch strings.TrimSpace(m) {
+	case "", modeExtraction:
+		return modeExtraction, true
+	case modeTeam5v5:
+		return modeTeam5v5, true
+	case modeSurvival:
+		return modeSurvival, true
+	}
+	return "", false
+}
 
 // building 建筑矩形(x1,z1)-(x2,z2)。敌人/出生点/物资箱不放进内部。
 type building struct {
@@ -107,6 +153,7 @@ var lootItems = []string{"医疗包", "弹药箱", "防弹插板", "金条", "�
 type Player struct {
 	ID        int
 	Name      string
+	Team      string // team5v5 时为 "blue",其余模式为空
 	X, Y, Z   float64
 	Yaw       float64
 	Pitch     float64
@@ -120,11 +167,14 @@ type Player struct {
 
 type Enemy struct {
 	ID        int
+	Name      string // team5v5 AI 名字,其余模式为空
+	Team      string // team5v5 时 "blue"/"red",其余模式为空
 	SpawnX    float64
 	SpawnZ    float64
 	X, Z      float64
 	Yaw       float64
 	HP        int
+	MaxHP     int
 	Alive     bool
 	State     string // patrol|chase|attack|dead
 	WaypointX float64
@@ -142,35 +192,250 @@ type Crate struct {
 	Opened bool
 }
 
+// Game 一个模式房间的完整世界。三个模式各一个 Game,互不干扰。
 type Game struct {
 	mu           sync.Mutex
+	mode         string
+	tick         int64
 	players      map[int]*Player
 	enemies      []*Enemy
 	crates       []*Crate
 	nextID       int
+	nextEnemyID  int
 	startedAt    time.Time
 	cratesResetA time.Time // 全部开启后重置时刻,零值=未排期
+
+	// team5v5
+	scoreBlue int
+	scoreRed  int
+	// survival
+	wave int
 }
 
-func newGame() *Game {
+func newGame(mode string) *Game {
 	g := &Game{
+		mode:      mode,
 		players:   make(map[int]*Player),
 		nextID:    1,
 		startedAt: time.Now(),
 	}
-	for i, s := range enemySpawns {
+	switch mode {
+	case modeTeam5v5:
+		g.ensureTeamAILocked() // 无玩家时蓝红各 5 个 AI 先打着,玩家进来替换蓝队 AI
+	case modeSurvival:
+		g.wave = 1
+		g.spawnWaveLocked(1)
+	default: // extraction
+		for i, s := range enemySpawns {
+			e := &Enemy{
+				ID: i, SpawnX: s[0], SpawnZ: s[1], X: s[0], Z: s[1],
+				HP: enemyMaxHP, MaxHP: enemyMaxHP, Alive: true, State: "patrol",
+				ShootCD: 0.5 + rand.Float64()*0.7,
+			}
+			g.pickWaypoint(e)
+			g.enemies = append(g.enemies, e)
+		}
+		g.nextEnemyID = len(enemySpawns)
+		for i, p := range cratePositions {
+			g.crates = append(g.crates, &Crate{ID: i, X: p[0], Z: p[1]})
+		}
+	}
+	return g
+}
+
+// teamSpawn team5v5 队伍出生点:蓝队南侧(z=40)、红队北侧(z=-44),横向排开。
+func teamSpawn(team string, slot int) (float64, float64) {
+	x := -16 + float64(slot%teamSize)*8
+	if team == "red" {
+		return x, -44
+	}
+	return x, 40
+}
+
+// ensureTeamAILocked 补齐/裁减 team5v5 AI:红队恒 5 个;蓝队 AI 补满至
+// 蓝队总人数 5(玩家越多 AI 越少,玩家 >=5 时无蓝队 AI)。须持有 g.mu 或初始化期。
+func (g *Game) ensureTeamAILocked() {
+	count := func(team string) int {
+		n := 0
+		for _, e := range g.enemies {
+			if e.Team == team {
+				n++
+			}
+		}
+		return n
+	}
+	spawn := func(team string) {
+		slot := count(team)
+		x, z := teamSpawn(team, slot)
 		e := &Enemy{
-			ID: i, SpawnX: s[0], SpawnZ: s[1], X: s[0], Z: s[1],
-			HP: enemyMaxHP, Alive: true, State: "patrol",
+			ID: g.nextEnemyID, Team: team,
+			Name:   fmt.Sprintf("%sAI%d", map[string]string{"blue": "蓝队", "red": "红队"}[team], slot+1),
+			SpawnX: x, SpawnZ: z, X: x, Z: z,
+			HP: enemyMaxHP, MaxHP: enemyMaxHP, Alive: true, State: "patrol",
 			ShootCD: 0.5 + rand.Float64()*0.7,
 		}
+		g.nextEnemyID++
 		g.pickWaypoint(e)
 		g.enemies = append(g.enemies, e)
 	}
-	for i, p := range cratePositions {
-		g.crates = append(g.crates, &Crate{ID: i, X: p[0], Z: p[1]})
+	for count("red") < teamSize {
+		spawn("red")
 	}
-	return g
+	wantBlue := teamSize - len(g.players)
+	if wantBlue < 0 {
+		wantBlue = 0
+	}
+	for count("blue") < wantBlue {
+		spawn("blue")
+	}
+	for count("blue") > wantBlue {
+		// 玩家加入顶替蓝队 AI:优先移除已死亡的,其次最后一个
+		idx := -1
+		for i, e := range g.enemies {
+			if e.Team == "blue" && !e.Alive {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			for i := len(g.enemies) - 1; i >= 0; i-- {
+				if g.enemies[i].Team == "blue" {
+					idx = i
+					break
+				}
+			}
+		}
+		g.enemies = append(g.enemies[:idx], g.enemies[idx+1:]...)
+	}
+}
+
+// waveEnemyCount 第 N 波敌人数量(递增,封顶 30)。
+func waveEnemyCount(wave int) int {
+	n := 4 + 2*wave
+	if n > 30 {
+		n = 30
+	}
+	return n
+}
+
+// waveEnemyHP 第 N 波敌人血量(递增)。
+func waveEnemyHP(wave int) int {
+	return survivalBaseHP + 20*wave
+}
+
+// spawnWaveLocked 生成一波 survival 敌人(替换上一波残骸)。须持有 g.mu 或初始化期。
+func (g *Game) spawnWaveLocked(wave int) {
+	g.wave = wave
+	g.enemies = nil
+	hp := waveEnemyHP(wave)
+	for i := 0; i < waveEnemyCount(wave); i++ {
+		s := enemySpawns[i%len(enemySpawns)]
+		x := clamp(s[0]+(rand.Float64()*6-3), mapMinX+1, mapMaxX-1)
+		z := clamp(s[1]+(rand.Float64()*6-3), mapMinZ+1, mapMaxZ-1)
+		if insideBuilding(x, z, 0.5) {
+			x, z = s[0], s[1]
+		}
+		e := &Enemy{
+			ID: g.nextEnemyID, SpawnX: x, SpawnZ: z, X: x, Z: z,
+			HP: hp, MaxHP: hp, Alive: true, State: "patrol",
+			ShootCD: 0.5 + rand.Float64()*0.7,
+		}
+		g.nextEnemyID++
+		g.pickWaypoint(e)
+		g.enemies = append(g.enemies, e)
+	}
+}
+
+// enemiesLeftLocked 存活敌人数(survival 的 enemies_left)。
+func (g *Game) enemiesLeftLocked() int {
+	n := 0
+	for _, e := range g.enemies {
+		if e.Alive {
+			n++
+		}
+	}
+	return n
+}
+
+// resetRoomLocked 房间无人时新玩家进来先重置对局状态,避免接手残局。须持有 g.mu。
+func (g *Game) resetRoomLocked() {
+	switch g.mode {
+	case modeTeam5v5:
+		g.scoreBlue, g.scoreRed = 0, 0
+		g.resetTeamPositionsLocked()
+	case modeSurvival:
+		g.spawnWaveLocked(1)
+	}
+}
+
+// resetTeamPositionsLocked team5v5 全员回出生点满血复活(比赛结束重置用)。须持有 g.mu。
+func (g *Game) resetTeamPositionsLocked() []map[string]any {
+	var events []map[string]any
+	slot := 0
+	ids := make([]int, 0, len(g.players))
+	for id := range g.players {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	for _, id := range ids {
+		p := g.players[id]
+		p.X, p.Z = teamSpawn("blue", slot)
+		slot++
+		p.Y = eyeHeight
+		p.Yaw = 0
+		p.HP = playerMaxHP
+		p.Alive = true
+		p.Extracted = false
+		p.RespawnAt = time.Time{}
+		events = append(events, event("respawn", map[string]any{
+			"player": p.ID,
+			"spawn":  [3]float64{round2(p.X), eyeHeight, round2(p.Z)},
+		}))
+	}
+	blueSlot, redSlot := 0, 0
+	for _, e := range g.enemies {
+		if e.Team == "red" {
+			e.SpawnX, e.SpawnZ = teamSpawn("red", redSlot)
+			redSlot++
+		} else {
+			e.SpawnX, e.SpawnZ = teamSpawn("blue", blueSlot)
+			blueSlot++
+		}
+		e.X, e.Z = e.SpawnX, e.SpawnZ
+		e.HP = e.MaxHP
+		e.Alive = true
+		e.State = "patrol"
+		e.AggroID = 0
+		e.ShootCD = 0.5 + rand.Float64()*0.7
+		g.pickWaypoint(e)
+	}
+	return events
+}
+
+// scoreEventLocked 当前比分事件。须持有 g.mu。
+func (g *Game) scoreEventLocked() map[string]any {
+	return event("score", map[string]any{
+		"score_blue": g.scoreBlue, "score_red": g.scoreRed, "target_score": targetScore,
+	})
+}
+
+// checkMatchEndLocked team5v5 任一队到达目标分:广播 match_end 并重置
+// 比分与全员位置,返回待广播事件。须持有 g.mu。
+func (g *Game) checkMatchEndLocked() []map[string]any {
+	if g.mode != modeTeam5v5 || (g.scoreBlue < targetScore && g.scoreRed < targetScore) {
+		return nil
+	}
+	winner := "blue"
+	if g.scoreRed > g.scoreBlue {
+		winner = "red"
+	}
+	events := []map[string]any{event("match_end", map[string]any{
+		"winner": winner, "score_blue": g.scoreBlue, "score_red": g.scoreRed,
+		"target_score": targetScore,
+	})}
+	g.scoreBlue, g.scoreRed = 0, 0
+	events = append(events, g.resetTeamPositionsLocked()...)
+	return events
 }
 
 // insideBuilding 点是否在任一建筑矩形内(pad 为外扩边距)。
@@ -278,20 +543,33 @@ func (g *Game) addPlayer(name string, c *Conn) *Player {
 	if len(g.players) >= maxPlayers {
 		return nil
 	}
+	if len(g.players) == 0 {
+		g.resetRoomLocked() // 空房间新开局,不接手上一局残局
+	}
 	if name == "" {
 		name = fmt.Sprintf("玩家%d", g.nextID)
 	}
 	x, z := randomSpawn()
+	team := ""
+	if g.mode == modeTeam5v5 {
+		team = "blue"
+		x, z = teamSpawn("blue", len(g.players))
+	}
 	p := &Player{
-		ID: g.nextID, Name: name,
+		ID: g.nextID, Name: name, Team: team,
 		X: x, Y: eyeHeight, Z: z,
 		HP: playerMaxHP, Alive: true,
 		conn: c,
 	}
 	g.nextID++
-	c.playerID = p.ID
+	if c != nil {
+		c.playerID = p.ID
+	}
 	g.players[p.ID] = p
-	log.Printf("玩家加入: %s (id=%d), 当前在线 %d", p.Name, p.ID, len(g.players))
+	if g.mode == modeTeam5v5 {
+		g.ensureTeamAILocked() // 玩家顶替一个蓝队 AI
+	}
+	log.Printf("玩家加入: %s (id=%d, mode=%s), 当前房间在线 %d", p.Name, p.ID, g.mode, len(g.players))
 	return p
 }
 
@@ -300,7 +578,10 @@ func (g *Game) removePlayer(id int) {
 	p, ok := g.players[id]
 	if ok {
 		delete(g.players, id)
-		log.Printf("玩家离开: %s (id=%d), 当前在线 %d", p.Name, id, len(g.players))
+		if g.mode == modeTeam5v5 {
+			g.ensureTeamAILocked() // 玩家离开,蓝队 AI 补回
+		}
+		log.Printf("玩家离开: %s (id=%d, mode=%s), 当前房间在线 %d", p.Name, id, g.mode, len(g.players))
 	}
 	g.mu.Unlock()
 	if ok {
@@ -385,8 +666,91 @@ func rayHitEnemy(ox, oy, oz, dx, dy, dz float64, e *Enemy) (float64, float64, bo
 	return best, oy + dy*best, true
 }
 
+// damageEnemyLocked 对敌人/AI 造成伤害,返回待广播事件。须持有 g.mu。
+// by 为击杀者玩家 id(0=AI 击杀),byTeam 为击杀者队伍(team5v5 计分用)。
+// 死亡处理按模式:extraction 20s 复活;team5v5 计分+5s 复活(可能触发
+// match_end 重置);survival 不复活,全灭则推进下一波并广播 wave 事件。
+func (g *Game) damageEnemyLocked(e *Enemy, amount int, by int, byTeam string, now time.Time) []map[string]any {
+	if !e.Alive {
+		return nil
+	}
+	e.HP -= amount
+	if by != 0 {
+		e.AggroID = by
+		e.AggroTill = now.Add(6 * time.Second)
+	}
+	if e.HP > 0 {
+		return []map[string]any{event("hit", map[string]any{
+			"enemy": e.ID, "hp": e.HP, "by": by, "team": e.Team,
+		})}
+	}
+	e.HP = 0
+	e.Alive = false
+	e.State = "dead"
+	e.AggroID = 0
+	events := []map[string]any{
+		event("hit", map[string]any{"enemy": e.ID, "hp": 0, "by": by, "team": e.Team}),
+		event("enemy_dead", map[string]any{"enemy": e.ID, "by": by, "team": e.Team}),
+	}
+	switch g.mode {
+	case modeTeam5v5:
+		e.RespawnAt = now.Add(aiRespawnTeam)
+		if e.Team == "red" {
+			g.scoreBlue++
+		} else {
+			g.scoreRed++
+		}
+		events = append(events, g.scoreEventLocked())
+		events = append(events, g.checkMatchEndLocked()...)
+	case modeSurvival:
+		e.RespawnAt = time.Time{} // 波次内不复活
+		if g.enemiesLeftLocked() == 0 {
+			next := g.wave + 1
+			g.spawnWaveLocked(next)
+			events = append(events, event("wave", map[string]any{
+				"wave": next, "enemies": waveEnemyCount(next), "enemies_left": g.enemiesLeftLocked(),
+			}))
+		}
+	default: // extraction
+		e.RespawnAt = now.Add(enemyRespawn)
+	}
+	return events
+}
+
+// damagePlayerLocked 对玩家造成伤害,返回待广播事件。须持有 g.mu。
+// byTeam 为攻击者队伍;team5v5 玩家被红队击杀时红队得分。
+// 玩家死亡 5s 后复活(survival 的 player_dead 带 wave 作为结算信息)。
+func (g *Game) damagePlayerLocked(p *Player, dmg int, byTeam string, now time.Time) []map[string]any {
+	if !p.Alive {
+		return nil
+	}
+	p.HP -= dmg
+	if p.HP > 0 {
+		return []map[string]any{event("player_hit", map[string]any{
+			"player": p.ID, "hp": p.HP, "dmg": dmg,
+		})}
+	}
+	p.HP = 0
+	p.Alive = false
+	p.RespawnAt = now.Add(playerRespawn)
+	dead := map[string]any{"player": p.ID}
+	if g.mode == modeSurvival {
+		dead["wave"] = g.wave
+	}
+	events := []map[string]any{
+		event("player_hit", map[string]any{"player": p.ID, "hp": 0, "dmg": dmg}),
+		event("player_dead", dead),
+	}
+	if g.mode == modeTeam5v5 && byTeam == "red" {
+		g.scoreRed++
+		events = append(events, g.scoreEventLocked())
+		events = append(events, g.checkMatchEndLocked()...)
+	}
+	return events
+}
+
 // handleShoot 服务端射线判定:广播 shot,命中最近的存活敌人则扣血并广播 hit,
-// 爆头(y>1.55)伤害 x2,打死广播 enemy_dead 并排期 20s 复活。
+// 爆头(y>1.55)伤害 x2。team5v5 只命中红队 AI(无友军伤害),击杀计分。
 func (g *Game) handleShoot(id int, m *clientMsg) {
 	dx, dy, dz := m.DX, m.DY, m.DZ
 	l := math.Sqrt(dx*dx + dy*dy + dz*dz)
@@ -424,6 +788,9 @@ func (g *Game) handleShoot(id int, m *clientMsg) {
 		if !e.Alive {
 			continue
 		}
+		if g.mode == modeTeam5v5 && e.Team != "red" {
+			continue // 无友军伤害:蓝队 AI 不可被玩家命中
+		}
 		if t, y, hit := rayHitEnemy(ox, oy, oz, dx, dy, dz, e); hit && t < hitT {
 			hitEnemy, hitT, hitY = e, t, y
 		}
@@ -433,23 +800,8 @@ func (g *Game) handleShoot(id int, m *clientMsg) {
 		if hitY > headshotY {
 			amount *= 2
 		}
-		hitEnemy.HP -= int(math.Round(amount))
-		hitEnemy.AggroID = id
-		hitEnemy.AggroTill = time.Now().Add(6 * time.Second)
-		if hitEnemy.HP <= 0 {
-			hitEnemy.HP = 0
-			hitEnemy.Alive = false
-			hitEnemy.State = "dead"
-			hitEnemy.RespawnAt = time.Now().Add(enemyRespawn)
-			hitEnemy.AggroID = 0
-			events = append(events,
-				event("hit", map[string]any{"enemy": hitEnemy.ID, "hp": 0, "by": id}),
-				event("enemy_dead", map[string]any{"enemy": hitEnemy.ID, "by": id}),
-			)
-		} else {
-			events = append(events,
-				event("hit", map[string]any{"enemy": hitEnemy.ID, "hp": hitEnemy.HP, "by": id}))
-		}
+		events = append(events, g.damageEnemyLocked(
+			hitEnemy, int(math.Round(amount)), id, p.Team, time.Now())...)
 	}
 	g.mu.Unlock()
 
@@ -463,7 +815,7 @@ func (g *Game) handleShoot(id int, m *clientMsg) {
 func (g *Game) handleLoot(id int, crateID int) {
 	g.mu.Lock()
 	p, ok := g.players[id]
-	if !ok || !p.Alive || crateID < 0 || crateID >= len(g.crates) {
+	if g.mode != modeExtraction || !ok || !p.Alive || crateID < 0 || crateID >= len(g.crates) {
 		g.mu.Unlock()
 		return
 	}
@@ -496,7 +848,7 @@ func (g *Game) handleLoot(id int, crateID int) {
 func (g *Game) handleExtract(id int) {
 	g.mu.Lock()
 	p, ok := g.players[id]
-	if !ok || !p.Alive || distXZ(p.X, p.Z, extractX, extractZ) > extractRadius {
+	if g.mode != modeExtraction || !ok || !p.Alive || distXZ(p.X, p.Z, extractX, extractZ) > extractRadius {
 		g.mu.Unlock()
 		return
 	}
@@ -552,11 +904,71 @@ func moveEnemy(e *Enemy, tx, tz, speed, dt float64) bool {
 	return true
 }
 
+// combatTarget AI 的攻击目标:玩家或对方 AI 二选一。
+type combatTarget struct {
+	player *Player
+	enemy  *Enemy
+	x, z   float64
+}
+
+// pickTargetLocked 为敌人/AI 选目标,返回目标与距离。须持有 g.mu。
+//   - extraction:仇恨优先,否则 35m 内最近存活玩家(原逻辑)。
+//   - survival:仇恨优先,否则最近存活玩家(不限距离,波次主动进攻)。
+//   - team5v5:最近的敌方单位(红队打玩家+蓝队 AI,蓝队 AI 打红队 AI),
+//     不限距离,双方主动推进交火。
+func (g *Game) pickTargetLocked(e *Enemy, now time.Time) (*combatTarget, float64) {
+	if g.mode == modeTeam5v5 {
+		var best *combatTarget
+		bestDist := math.Inf(1)
+		consider := func(t *combatTarget) {
+			if d := distXZ(e.X, e.Z, t.x, t.z); d < bestDist {
+				best, bestDist = t, d
+			}
+		}
+		if e.Team == "red" {
+			for _, p := range g.players {
+				if p.Alive {
+					consider(&combatTarget{player: p, x: p.X, z: p.Z})
+				}
+			}
+		}
+		for _, o := range g.enemies {
+			if o.Alive && o.Team != "" && o.Team != e.Team {
+				consider(&combatTarget{enemy: o, x: o.X, z: o.Z})
+			}
+		}
+		return best, bestDist
+	}
+
+	// extraction / survival:目标是玩家
+	if e.AggroID != 0 && now.Before(e.AggroTill) {
+		if p, ok := g.players[e.AggroID]; ok && p.Alive {
+			return &combatTarget{player: p, x: p.X, z: p.Z}, distXZ(e.X, e.Z, p.X, p.Z)
+		}
+	}
+	e.AggroID = 0
+	var best *Player
+	bestDist := math.Inf(1)
+	for _, p := range g.players {
+		if !p.Alive {
+			continue
+		}
+		if d := distXZ(e.X, e.Z, p.X, p.Z); d < bestDist && (g.mode == modeSurvival || d < enemySight) {
+			best, bestDist = p, d
+		}
+	}
+	if best == nil {
+		return nil, math.Inf(1)
+	}
+	return &combatTarget{player: best, x: best.X, z: best.Z}, bestDist
+}
+
 // step 推进模拟 dt 秒,返回待广播事件。调用方须持有 g.mu。
 func (g *Game) step(dt float64, now time.Time) []map[string]any {
+	g.tick++
 	var events []map[string]any
 
-	// 物资箱全部开启后 60s 重置
+	// 物资箱全部开启后 60s 重置(extraction)
 	if !g.cratesResetA.IsZero() && !now.Before(g.cratesResetA) {
 		for _, c := range g.crates {
 			c.Opened = false
@@ -564,16 +976,20 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 		g.cratesResetA = time.Time{}
 	}
 
-	// 玩家复活(死亡/撤离 5s 后,出生区满血)
+	// 玩家复活(死亡/撤离 5s 后,出生区满血;team5v5 回蓝队出生点)
 	for _, p := range g.players {
 		if !p.Alive && !p.RespawnAt.IsZero() && !now.Before(p.RespawnAt) {
-			p.X, p.Z = randomSpawn()
+			if g.mode == modeTeam5v5 {
+				p.X, p.Z = teamSpawn("blue", p.ID)
+			} else {
+				p.X, p.Z = randomSpawn()
+			}
 			p.Y = eyeHeight
 			p.HP = playerMaxHP
 			p.Alive = true
 			p.Extracted = false
 			p.RespawnAt = time.Time{}
-			// 协议外补充事件:告知客户端把本地玩家瞬移到 spawn;不认识的客户端忽略即可,
+			// 补充事件:告知客户端把本地玩家瞬移到 spawn;不认识的客户端忽略即可,
 			// 也可凭 snapshot 里 alive 由 false 变 true + 位置跳变自行对齐。
 			events = append(events, event("respawn", map[string]any{
 				"player": p.ID,
@@ -584,9 +1000,10 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 
 	for _, e := range g.enemies {
 		if !e.Alive {
-			if !now.Before(e.RespawnAt) {
+			// survival 波次内不复活(RespawnAt 为零值);其余模式到时回出生点满血
+			if g.mode != modeSurvival && !e.RespawnAt.IsZero() && !now.Before(e.RespawnAt) {
 				e.X, e.Z = e.SpawnX, e.SpawnZ
-				e.HP = enemyMaxHP
+				e.HP = e.MaxHP
 				e.Alive = true
 				e.State = "patrol"
 				e.ShootCD = 0.5 + rand.Float64()*0.7
@@ -595,32 +1012,13 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 			continue
 		}
 
-		// 选目标:被打后的仇恨目标优先,否则 35m 内最近的存活玩家
-		var target *Player
-		targetDist := math.Inf(1)
-		if e.AggroID != 0 && now.Before(e.AggroTill) {
-			if p, ok := g.players[e.AggroID]; ok && p.Alive {
-				target = p
-				targetDist = distXZ(e.X, e.Z, p.X, p.Z)
-			}
-		}
-		if target == nil {
-			e.AggroID = 0
-			for _, p := range g.players {
-				if !p.Alive {
-					continue
-				}
-				if d := distXZ(e.X, e.Z, p.X, p.Z); d < enemySight && d < targetDist {
-					target, targetDist = p, d
-				}
-			}
-		}
+		target, targetDist := g.pickTargetLocked(e, now)
 
 		switch {
 		case target != nil && targetDist < enemyShootRng:
 			// 停下射击:每 0.9-1.4s 一发,命中率 15m 内 55%、更远 35%,伤害 8-16
 			e.State = "attack"
-			e.Yaw = yawFacing(target.X-e.X, target.Z-e.Z)
+			e.Yaw = yawFacing(target.x-e.X, target.z-e.Z)
 			e.ShootCD -= dt
 			if e.ShootCD <= 0 {
 				e.ShootCD = 0.9 + rand.Float64()*0.5
@@ -630,25 +1028,17 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 				}
 				if rand.Float64() < hitChance {
 					dmg := 8 + rand.Intn(9)
-					target.HP -= dmg
-					if target.HP <= 0 {
-						target.HP = 0
-						target.Alive = false
-						target.RespawnAt = now.Add(playerRespawn)
-						events = append(events,
-							event("player_hit", map[string]any{"player": target.ID, "hp": 0, "dmg": dmg}),
-							event("player_dead", map[string]any{"player": target.ID}),
-						)
-					} else {
-						events = append(events,
-							event("player_hit", map[string]any{"player": target.ID, "hp": target.HP, "dmg": dmg}))
+					if target.player != nil {
+						events = append(events, g.damagePlayerLocked(target.player, dmg, e.Team, now)...)
+					} else if target.enemy != nil {
+						events = append(events, g.damageEnemyLocked(target.enemy, dmg, 0, e.Team, now)...)
 					}
 				}
 			}
 		case target != nil:
 			e.State = "chase"
 			e.ShootCD = math.Max(e.ShootCD-dt, 0.3) // 进入射程后别立刻开火
-			moveEnemy(e, target.X, target.Z, enemyChase, dt)
+			moveEnemy(e, target.x, target.z, enemyChase, dt)
 		default:
 			e.State = "patrol"
 			if !e.HasWP || distXZ(e.X, e.Z, e.WaypointX, e.WaypointZ) < 1 {
@@ -669,6 +1059,7 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 type snapshotPlayer struct {
 	ID        int     `json:"id"`
 	Name      string  `json:"name"`
+	Team      string  `json:"team,omitempty"` // team5v5: "blue"
 	X         float64 `json:"x"`
 	Y         float64 `json:"y"`
 	Z         float64 `json:"z"`
@@ -681,11 +1072,14 @@ type snapshotPlayer struct {
 
 type snapshotEnemy struct {
 	ID    int     `json:"id"`
+	Name  string  `json:"name,omitempty"` // team5v5 AI 名字
+	Team  string  `json:"team,omitempty"` // team5v5: "blue"/"red"
 	X     float64 `json:"x"`
 	Y     float64 `json:"y"`
 	Z     float64 `json:"z"`
 	Yaw   float64 `json:"yaw"`
 	HP    int     `json:"hp"`
+	MaxHP int     `json:"max_hp"`
 	Alive bool    `json:"alive"`
 	State string  `json:"state"`
 }
@@ -698,19 +1092,41 @@ type snapshotCrate struct {
 }
 
 type snapshotMsg struct {
-	T       string           `json:"t"`
+	T            string `json:"t"`
+	Mode         string `json:"mode"`
+	Tick         int64  `json:"tick"`
+	PlayersCount int    `json:"players_count"`
+	// team5v5 模式状态(指针+omitempty:0 分也照常输出,其他模式不出现)
+	ScoreBlue   *int `json:"score_blue,omitempty"`
+	ScoreRed    *int `json:"score_red,omitempty"`
+	TargetScore *int `json:"target_score,omitempty"`
+	// survival 模式状态
+	Wave        *int `json:"wave,omitempty"`
+	EnemiesLeft *int `json:"enemies_left,omitempty"`
+
 	Players []snapshotPlayer `json:"players"`
 	Enemies []snapshotEnemy  `json:"enemies"`
 	Crates  []snapshotCrate  `json:"crates"`
 }
 
-func (g *Game) broadcastSnapshot() {
-	g.mu.Lock()
+// snapshotLocked 构建当前房间 snapshot。须持有 g.mu。
+func (g *Game) snapshotLocked() snapshotMsg {
 	msg := snapshotMsg{
-		T:       "snapshot",
-		Players: make([]snapshotPlayer, 0, len(g.players)),
-		Enemies: make([]snapshotEnemy, 0, len(g.enemies)),
-		Crates:  make([]snapshotCrate, 0, len(g.crates)),
+		T:            "snapshot",
+		Mode:         g.mode,
+		Tick:         g.tick,
+		PlayersCount: len(g.players),
+		Players:      make([]snapshotPlayer, 0, len(g.players)),
+		Enemies:      make([]snapshotEnemy, 0, len(g.enemies)),
+		Crates:       make([]snapshotCrate, 0, len(g.crates)),
+	}
+	switch g.mode {
+	case modeTeam5v5:
+		sb, sr, ts := g.scoreBlue, g.scoreRed, targetScore
+		msg.ScoreBlue, msg.ScoreRed, msg.TargetScore = &sb, &sr, &ts
+	case modeSurvival:
+		w, left := g.wave, g.enemiesLeftLocked()
+		msg.Wave, msg.EnemiesLeft = &w, &left
 	}
 	ids := make([]int, 0, len(g.players))
 	for id := range g.players {
@@ -720,7 +1136,7 @@ func (g *Game) broadcastSnapshot() {
 	for _, id := range ids {
 		p := g.players[id]
 		msg.Players = append(msg.Players, snapshotPlayer{
-			ID: p.ID, Name: p.Name,
+			ID: p.ID, Name: p.Name, Team: p.Team,
 			X: round2(p.X), Y: round2(p.Y), Z: round2(p.Z),
 			Yaw: round2(p.Yaw), Pitch: round2(p.Pitch),
 			HP: p.HP, Alive: p.Alive, Extracted: p.Extracted,
@@ -728,8 +1144,9 @@ func (g *Game) broadcastSnapshot() {
 	}
 	for _, e := range g.enemies {
 		msg.Enemies = append(msg.Enemies, snapshotEnemy{
-			ID: e.ID, X: round2(e.X), Y: 0, Z: round2(e.Z),
-			Yaw: round2(e.Yaw), HP: e.HP, Alive: e.Alive, State: e.State,
+			ID: e.ID, Name: e.Name, Team: e.Team,
+			X: round2(e.X), Y: 0, Z: round2(e.Z),
+			Yaw: round2(e.Yaw), HP: e.HP, MaxHP: e.MaxHP, Alive: e.Alive, State: e.State,
 		})
 	}
 	for _, c := range g.crates {
@@ -737,6 +1154,12 @@ func (g *Game) broadcastSnapshot() {
 			ID: c.ID, X: c.X, Z: c.Z, Opened: c.Opened,
 		})
 	}
+	return msg
+}
+
+func (g *Game) broadcastSnapshot() {
+	g.mu.Lock()
+	msg := g.snapshotLocked()
 	conns := g.connsLocked(0)
 	g.mu.Unlock()
 
@@ -755,16 +1178,27 @@ func (g *Game) broadcastSnapshot() {
 // ---------------------------------------------------------------------------
 
 type Server struct {
-	game *Game
-	done chan struct{}
-	once sync.Once
+	rooms     map[string]*Game // mode -> 独立房间/世界
+	webDir    string           // 网页版静态目录(含 index.html 时托管)
+	startedAt time.Time
+	done      chan struct{}
+	once      sync.Once
 }
 
 func newServer() *Server {
-	return &Server{game: newGame(), done: make(chan struct{})}
+	return &Server{
+		rooms: map[string]*Game{
+			modeExtraction: newGame(modeExtraction),
+			modeTeam5v5:    newGame(modeTeam5v5),
+			modeSurvival:   newGame(modeSurvival),
+		},
+		webDir:    "web",
+		startedAt: time.Now(),
+		done:      make(chan struct{}),
+	}
 }
 
-// run 10Hz 模拟 + snapshot 广播,直到 stop。
+// run 10Hz 推进三个房间的模拟 + snapshot 广播,直到 stop。
 func (s *Server) run() {
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
@@ -779,13 +1213,15 @@ func (s *Server) run() {
 			if dt > 0.25 {
 				dt = 0.25
 			}
-			s.game.mu.Lock()
-			events := s.game.step(dt, now)
-			s.game.mu.Unlock()
-			for _, ev := range events {
-				s.game.broadcastEvent(ev, 0)
+			for _, g := range s.rooms {
+				g.mu.Lock()
+				events := g.step(dt, now)
+				g.mu.Unlock()
+				for _, ev := range events {
+					g.broadcastEvent(ev, 0)
+				}
+				g.broadcastSnapshot()
 			}
-			s.game.broadcastSnapshot()
 		}
 	}
 }
@@ -804,32 +1240,107 @@ func (s *Server) handler() http.Handler {
 		s.handleWS(w, r)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if s.serveWeb(w, r) {
+			return // web/ 网页版托管已处理
+		}
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
 		}
-		g := s.game
-		g.mu.Lock()
-		online := len(g.players)
-		enemiesAlive := 0
-		for _, e := range g.enemies {
-			if e.Alive {
-				enemiesAlive++
-			}
+		var sb strings.Builder
+		total := 0
+		for _, mode := range []string{modeExtraction, modeTeam5v5, modeSurvival} {
+			g := s.rooms[mode]
+			g.mu.Lock()
+			online := len(g.players)
+			total += online
+			fmt.Fprintf(&sb, "%s 房间: %d 人 (tick %d)\n", mode, online, g.tick)
+			g.mu.Unlock()
 		}
-		cratesOpened := 0
-		for _, c := range g.crates {
-			if c.Opened {
-				cratesOpened++
-			}
-		}
-		uptime := time.Since(g.startedAt).Round(time.Second)
-		g.mu.Unlock()
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprintf(w, "《真实火线》联机服务端\n在线玩家: %d\n存活敌人: %d/%d\n已开物资箱: %d/%d\n运行时长: %s\nWebSocket: /ws\n健康检查: /health\n",
-			online, enemiesAlive, len(enemySpawns), cratesOpened, len(cratePositions), uptime)
+		fmt.Fprintf(w, "《真实火线》联机服务端 v2.0.0 (协议 v%d)\n在线玩家: %d\n%s运行时长: %s\nWebSocket: /ws\n健康检查: /health\n",
+			protocolVersion, total, sb.String(), time.Since(s.startedAt).Round(time.Second))
 	})
 	return mux
+}
+
+// webMIME 静态资源 MIME(覆盖 Godot 网页导出产物)。
+var webMIME = map[string]string{
+	".html": "text/html; charset=utf-8",
+	".js":   "text/javascript; charset=utf-8",
+	".mjs":  "text/javascript; charset=utf-8",
+	".wasm": "application/wasm",
+	".pck":  "application/octet-stream",
+	".css":  "text/css; charset=utf-8",
+	".json": "application/json",
+	".png":  "image/png",
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".gif":  "image/gif",
+	".svg":  "image/svg+xml",
+	".ico":  "image/x-icon",
+	".txt":  "text/plain; charset=utf-8",
+	".mp3":  "audio/mpeg",
+	".ogg":  "audio/ogg",
+	".wav":  "audio/wav",
+}
+
+// serveWeb webDir 存在且含 index.html 时托管静态文件,返回 true 表示已处理
+// (含 404/拒绝)。无 web/ 时返回 false,根路径走状态页。防目录穿越:
+// 清洗路径后校验目标仍在 webDir 内,含 .. 段的请求直接拒绝。
+func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) bool {
+	indexPath := filepath.Join(s.webDir, "index.html")
+	if st, err := os.Stat(indexPath); err != nil || st.IsDir() {
+		return false
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return true
+	}
+	// 目录穿越拒绝:原始路径含 .. 段(含编码形式解码后)一律 403
+	for _, seg := range strings.Split(r.URL.Path, "/") {
+		if seg == ".." {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return true
+		}
+	}
+	clean := path.Clean("/" + r.URL.Path)
+	webAbs, err := filepath.Abs(s.webDir)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return true
+	}
+	target := filepath.Join(webAbs, filepath.FromSlash(strings.TrimPrefix(clean, "/")))
+	if target != webAbs && !strings.HasPrefix(target, webAbs+string(filepath.Separator)) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return true
+	}
+	st, err := os.Stat(target)
+	if err == nil && st.IsDir() {
+		target = filepath.Join(target, "index.html")
+		st, err = os.Stat(target)
+	}
+	if err != nil || st.IsDir() {
+		http.NotFound(w, r)
+		return true
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		http.NotFound(w, r)
+		return true
+	}
+	defer f.Close()
+	if ct, ok := webMIME[strings.ToLower(filepath.Ext(target))]; ok {
+		w.Header().Set("Content-Type", ct)
+	}
+	// Godot 网页版需要跨源隔离(SharedArrayBuffer);index 不缓存保证拿新版
+	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+	w.Header().Set("Cross-Origin-Embedder-Policy", "require-corp")
+	if strings.HasSuffix(strings.ToLower(target), ".html") {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	http.ServeContent(w, r, filepath.Base(target), st.ModTime(), f)
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -837,30 +1348,38 @@ func (s *Server) handler() http.Handler {
 // ---------------------------------------------------------------------------
 
 type clientMsg struct {
-	T     string          `json:"t"`
-	Name  string          `json:"name"`
-	X     float64         `json:"x"`
-	Y     float64         `json:"y"`
-	Z     float64         `json:"z"`
-	Yaw   float64         `json:"yaw"`
-	Pitch float64         `json:"pitch"`
-	HP    int             `json:"hp"` // 忽略,以服务端为准
-	OX    float64         `json:"ox"`
-	OY    float64         `json:"oy"`
-	OZ    float64         `json:"oz"`
-	DX    float64         `json:"dx"`
-	DY    float64         `json:"dy"`
-	DZ    float64         `json:"dz"`
-	Dmg   float64         `json:"dmg"`
-	ID    *int            `json:"id"` // loot 的物资箱 id(指针区分缺省与 0)
-	TS    json.RawMessage `json:"ts"` // ping 时间戳,原样回 pong
+	T        string          `json:"t"`
+	Name     string          `json:"name"`
+	Password string          `json:"password"` // join 进服密码(只校验哈希,不落日志)
+	Mode     string          `json:"mode"`     // join 模式:extraction|team5v5|survival
+	Version  int             `json:"version"`  // join 协议版本(v2)
+	X        float64         `json:"x"`
+	Y        float64         `json:"y"`
+	Z        float64         `json:"z"`
+	Yaw      float64         `json:"yaw"`
+	Pitch    float64         `json:"pitch"`
+	HP       int             `json:"hp"` // 忽略,以服务端为准
+	OX       float64         `json:"ox"`
+	OY       float64         `json:"oy"`
+	OZ       float64         `json:"oz"`
+	DX       float64         `json:"dx"`
+	DY       float64         `json:"dy"`
+	DZ       float64         `json:"dz"`
+	Dmg      float64         `json:"dmg"`
+	ID       *int            `json:"id"` // loot 的物资箱 id(指针区分缺省与 0)
+	TS       json.RawMessage `json:"ts"` // ping 时间戳,原样回 pong
 }
 
 type welcomeMsg struct {
-	T     string     `json:"t"`
-	ID    int        `json:"id"`
-	Name  string     `json:"name"`
-	Spawn [3]float64 `json:"spawn"`
+	T       string     `json:"t"`
+	ID      int        `json:"id"`
+	Name    string     `json:"name"`
+	Spawn   [3]float64 `json:"spawn"`
+	Mode    string     `json:"mode"`
+	Tick    int64      `json:"tick"`
+	Players int        `json:"players"` // 当前房间玩家数(含自己)
+	Version int        `json:"version"`
+	Team    string     `json:"team,omitempty"` // team5v5: "blue"
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -873,11 +1392,19 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	go c.writePump()
 
 	joined := false
+	var room *Game // join 成功后所在的模式房间
 	defer func() {
-		if joined {
-			s.game.removePlayer(c.playerID)
+		if joined && room != nil {
+			room.removePlayer(c.playerID)
 		}
 	}()
+	// sendError 同步写一条 error 后由调用方关闭连接(保证客户端先收到错误再断开)
+	sendError := func(code, message string) {
+		data, _ := json.Marshal(map[string]any{
+			"t": "error", "code": code, "message": message,
+		})
+		_ = c.writeFrame(opText, data)
+	}
 
 	for {
 		opcode, raw, err := c.readMessage()
@@ -896,23 +1423,43 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			if joined {
 				continue
 			}
-			p := s.game.addPlayer(cleanName(msg.Name), c)
+			if !checkPassword(msg.Password) {
+				log.Printf("进服密码错误,拒绝加入 (%s)", r.RemoteAddr)
+				sendError("bad_password", "进服密码错误")
+				return
+			}
+			mode, ok := normalizeMode(msg.Mode)
+			if !ok {
+				log.Printf("未知模式 %q,拒绝加入 (%s)", msg.Mode, r.RemoteAddr)
+				sendError("bad_mode", "未知游戏模式")
+				return
+			}
+			room = s.rooms[mode]
+			p := room.addPlayer(cleanName(msg.Name), c)
 			if p == nil {
-				log.Printf("服务器满员,拒绝连接 (%s)", r.RemoteAddr)
+				log.Printf("房间满员,拒绝连接 (%s, mode=%s)", r.RemoteAddr, mode)
+				sendError("room_full", "房间已满")
 				return
 			}
 			joined = true
+			room.mu.Lock()
 			welcome, _ := json.Marshal(welcomeMsg{
 				T: "welcome", ID: p.ID, Name: p.Name,
-				Spawn: [3]float64{round2(p.X), eyeHeight, round2(p.Z)},
+				Spawn:   [3]float64{round2(p.X), eyeHeight, round2(p.Z)},
+				Mode:    mode,
+				Tick:    room.tick,
+				Players: len(room.players),
+				Version: protocolVersion,
+				Team:    p.Team,
 			})
+			room.mu.Unlock()
 			select {
 			case c.send <- welcome:
 			default:
 				return
 			}
-			s.game.markReady(p.ID)
-			s.game.broadcastEvent(event("join", map[string]any{
+			room.markReady(p.ID)
+			room.broadcastEvent(event("join", map[string]any{
 				"player": p.ID, "name": p.Name,
 			}), p.ID)
 		case "ping":
@@ -931,19 +1478,19 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 		case "state":
 			if joined {
-				s.game.handleState(c.playerID, &msg)
+				room.handleState(c.playerID, &msg)
 			}
 		case "shoot":
 			if joined {
-				s.game.handleShoot(c.playerID, &msg)
+				room.handleShoot(c.playerID, &msg)
 			}
 		case "loot":
 			if joined && msg.ID != nil {
-				s.game.handleLoot(c.playerID, *msg.ID)
+				room.handleLoot(c.playerID, *msg.ID)
 			}
 		case "extract":
 			if joined {
-				s.game.handleExtract(c.playerID)
+				room.handleExtract(c.playerID)
 			}
 		}
 	}
@@ -1211,8 +1758,8 @@ func main() {
 		Handler:           srv.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	log.Printf("《真实火线》服务端启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health)", port)
-	log.Printf("世界:敌人 %d、物资箱 %d、撤离点 (%.0f,%.0f) 半径 %.0fm、snapshot 10Hz",
-		len(enemySpawns), len(cratePositions), extractX, extractZ, extractRadius)
+	log.Printf("《真实火线》服务端 v2.0.0 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,进服密码校验已启用)", port, protocolVersion)
+	log.Printf("房间:%s(敌人 %d、物资箱 %d、撤离点 (%.0f,%.0f)) / %s(5v5 先到 %d 分) / %s(波次进攻),snapshot 10Hz;web/ 存在时托管网页版",
+		modeExtraction, len(enemySpawns), len(cratePositions), extractX, extractZ, modeTeam5v5, targetScore, modeSurvival)
 	log.Fatal(httpServer.ListenAndServe())
 }

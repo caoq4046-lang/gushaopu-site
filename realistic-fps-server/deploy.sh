@@ -12,12 +12,12 @@ for f in index.pck index.png index.icon.png index.apple-touch-icon.png; do
   base64 -d web/$f.b64 > web/$f
   rm -f web/$f.b64
 done
-for n in 1 2 3 4; do
+for n in 01 02 03 04 05 06 07 08 09 10 11 12; do
   wget -q -O web/index.wasm.part$n.b64 $BASE/realistic-fps-web/index.wasm.part$n.b64
   base64 -d web/index.wasm.part$n.b64 > web/index.wasm.part$n
   rm -f web/index.wasm.part$n.b64
 done
-cat web/index.wasm.part1 web/index.wasm.part2 web/index.wasm.part3 web/index.wasm.part4 > web/index.wasm
-rm -f web/index.wasm.part1 web/index.wasm.part2 web/index.wasm.part3 web/index.wasm.part4
+cat web/index.wasm.part01 web/index.wasm.part02 web/index.wasm.part03 web/index.wasm.part04 web/index.wasm.part05 web/index.wasm.part06 web/index.wasm.part07 web/index.wasm.part08 web/index.wasm.part09 web/index.wasm.part10 web/index.wasm.part11 web/index.wasm.part12 > web/index.wasm
+rm -f web/index.wasm.part01 web/index.wasm.part02 web/index.wasm.part03 web/index.wasm.part04 web/index.wasm.part05 web/index.wasm.part06 web/index.wasm.part07 web/index.wasm.part08 web/index.wasm.part09 web/index.wasm.part10 web/index.wasm.part11 web/index.wasm.part12
 ls -la web/
 exec go run .

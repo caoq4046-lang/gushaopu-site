@@ -15,11 +15,13 @@ package main
 
 import (
 	"bufio"
+	cryptorand "crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +34,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -160,6 +163,9 @@ type Player struct {
 	HP        int
 	Alive     bool
 	Extracted bool
+	Kills     int // 本局击杀敌人数(管理页展示)
+	Deaths    int // 本局死亡次数
+	Coins     int // 本局搜刮金币累计
 	RespawnAt time.Time
 	conn      *Conn
 	ready     bool // welcome 已入队后才接收广播,保证 welcome 是第一条消息
@@ -210,14 +216,20 @@ type Game struct {
 	scoreRed  int
 	// survival
 	wave int
+
+	// onEvent 管理页事件日志回调(Server 注入;nil 时不记录)
+	onEvent func(room, kind, text string)
+	// lastTickAt 最近一次 tick 时刻(看门狗停滞检测)
+	lastTickAt time.Time
 }
 
 func newGame(mode string) *Game {
 	g := &Game{
-		mode:      mode,
-		players:   make(map[int]*Player),
-		nextID:    1,
-		startedAt: time.Now(),
+		mode:       mode,
+		players:    make(map[int]*Player),
+		nextID:     1,
+		startedAt:  time.Now(),
+		lastTickAt: time.Now(),
 	}
 	switch mode {
 	case modeTeam5v5:
@@ -517,6 +529,7 @@ func sendToConns(conns []*Conn, data []byte) {
 }
 
 // broadcastEvent 广播一条 {"t":"event",...}。excludeID=0 表示发给所有人。
+// 重要事件(加入/离开/击杀/阵亡/搜刮/撤离/波次/比赛结束)同时记入管理页日志。
 func (g *Game) broadcastEvent(ev map[string]any, excludeID int) {
 	data, err := json.Marshal(ev)
 	if err != nil {
@@ -524,8 +537,52 @@ func (g *Game) broadcastEvent(ev map[string]any, excludeID int) {
 	}
 	g.mu.Lock()
 	conns := g.connsLocked(excludeID)
+	kind, _ := ev["kind"].(string)
+	text := g.describeEventLocked(kind, ev)
+	cb := g.onEvent
 	g.mu.Unlock()
+	if cb != nil && text != "" {
+		cb(g.mode, kind, text)
+	}
 	sendToConns(conns, data)
+}
+
+// describeEventLocked 把事件翻成管理页日志一句话;不记录的事件返回空串。须持有 g.mu。
+func (g *Game) describeEventLocked(kind string, ev map[string]any) string {
+	nameOf := func(key string) string {
+		if n, ok := ev[key].(string); ok && n != "" {
+			return n
+		}
+		if id, ok := ev[key].(int); ok {
+			if p, exists := g.players[id]; exists {
+				return p.Name
+			}
+			return fmt.Sprintf("玩家%d", id)
+		}
+		return "玩家"
+	}
+	switch kind {
+	case "join":
+		return nameOf("name") + " 加入了房间"
+	case "leave":
+		return nameOf("name") + " 离开了房间"
+	case "enemy_dead":
+		if by, ok := ev["by"].(int); ok && by != 0 {
+			return nameOf("by") + " 击杀了一名敌人"
+		}
+		return "一名敌人被击杀"
+	case "player_dead":
+		return nameOf("player") + " 阵亡"
+	case "loot":
+		return fmt.Sprintf("%s 搜刮了物资箱(+%v 金币,%v)", nameOf("by"), ev["coins"], ev["item"])
+	case "extracted":
+		return nameOf("player") + " 成功撤离"
+	case "wave":
+		return fmt.Sprintf("生存波次推进到第 %v 波", ev["wave"])
+	case "match_end":
+		return fmt.Sprintf("团队竞技比赛结束,比分 %v : %v", ev["score_blue"], ev["score_red"])
+	}
+	return ""
 }
 
 func event(kind string, fields map[string]any) map[string]any {
@@ -585,7 +642,7 @@ func (g *Game) removePlayer(id int) {
 	}
 	g.mu.Unlock()
 	if ok {
-		g.broadcastEvent(event("leave", map[string]any{"player": id}), 0)
+		g.broadcastEvent(event("leave", map[string]any{"player": id, "name": p.Name}), 0)
 	}
 }
 
@@ -688,6 +745,11 @@ func (g *Game) damageEnemyLocked(e *Enemy, amount int, by int, byTeam string, no
 	e.Alive = false
 	e.State = "dead"
 	e.AggroID = 0
+	if by != 0 {
+		if killer, ok := g.players[by]; ok {
+			killer.Kills++
+		}
+	}
 	events := []map[string]any{
 		event("hit", map[string]any{"enemy": e.ID, "hp": 0, "by": by, "team": e.Team}),
 		event("enemy_dead", map[string]any{"enemy": e.ID, "by": by, "team": e.Team}),
@@ -732,6 +794,7 @@ func (g *Game) damagePlayerLocked(p *Player, dmg int, byTeam string, now time.Ti
 	}
 	p.HP = 0
 	p.Alive = false
+	p.Deaths++
 	p.RespawnAt = now.Add(playerRespawn)
 	dead := map[string]any{"player": p.ID}
 	if g.mode == modeSurvival {
@@ -826,6 +889,7 @@ func (g *Game) handleLoot(id int, crateID int) {
 	}
 	c.Opened = true
 	coins := 60 + rand.Intn(241)
+	p.Coins += coins
 	item := lootItems[rand.Intn(len(lootItems))]
 	allOpened := true
 	for _, other := range g.crates {
@@ -966,6 +1030,7 @@ func (g *Game) pickTargetLocked(e *Enemy, now time.Time) (*combatTarget, float64
 // step 推进模拟 dt 秒,返回待广播事件。调用方须持有 g.mu。
 func (g *Game) step(dt float64, now time.Time) []map[string]any {
 	g.tick++
+	g.lastTickAt = now
 	var events []map[string]any
 
 	// 物资箱全部开启后 60s 重置(extraction)
@@ -1183,23 +1248,64 @@ type Server struct {
 	startedAt time.Time
 	done      chan struct{}
 	once      sync.Once
+
+	// 管理页:事件日志环形缓冲(最近 100 条)+ 登录 token(内存,2 小时过期)
+	adminMu     sync.Mutex
+	eventLog    []adminEvent
+	adminTokens map[string]time.Time
+
+	// 内层看门狗:tick 停滞检测 + panic 恢复计数
+	wdMu          sync.Mutex
+	wdChecks      int64
+	wdRecoveries  int64
+	wdPanics      int64
+	wdLastCheckAt time.Time
+	wdLastRecover string
+}
+
+// adminEvent 管理页最近事件一条。
+type adminEvent struct {
+	Time int64  `json:"time"` // Unix 秒
+	Room string `json:"room"`
+	Kind string `json:"kind"`
+	Text string `json:"text"`
 }
 
 func newServer() *Server {
-	return &Server{
+	s := &Server{
 		rooms: map[string]*Game{
 			modeExtraction: newGame(modeExtraction),
 			modeTeam5v5:    newGame(modeTeam5v5),
 			modeSurvival:   newGame(modeSurvival),
 		},
-		webDir:    "web",
-		startedAt: time.Now(),
-		done:      make(chan struct{}),
+		webDir:      "web",
+		startedAt:   time.Now(),
+		done:        make(chan struct{}),
+		adminTokens: make(map[string]time.Time),
+	}
+	for _, g := range s.rooms {
+		g.onEvent = s.recordEvent
+	}
+	s.recordEvent("", "server", "服务端启动,三房间就绪")
+	return s
+}
+
+// recordEvent 记一条管理页事件,只保留最近 100 条。
+func (s *Server) recordEvent(room, kind, text string) {
+	s.adminMu.Lock()
+	defer s.adminMu.Unlock()
+	s.eventLog = append(s.eventLog, adminEvent{
+		Time: time.Now().Unix(), Room: room, Kind: kind, Text: text,
+	})
+	if len(s.eventLog) > 100 {
+		s.eventLog = append([]adminEvent(nil), s.eventLog[len(s.eventLog)-100:]...)
 	}
 }
 
 // run 10Hz 推进三个房间的模拟 + snapshot 广播,直到 stop。
+// 同时启动内层看门狗 goroutine(每 5 秒检查房间 tick 停滞)。
 func (s *Server) run() {
+	go s.watchdogLoop()
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	last := time.Now()
@@ -1214,15 +1320,109 @@ func (s *Server) run() {
 				dt = 0.25
 			}
 			for _, g := range s.rooms {
-				g.mu.Lock()
-				events := g.step(dt, now)
-				g.mu.Unlock()
-				for _, ev := range events {
-					g.broadcastEvent(ev, 0)
-				}
-				g.broadcastSnapshot()
+				s.tickRoom(g, dt, now)
 			}
 		}
+	}
+}
+
+// tickRoom 推进一个房间一 tick;panic 被 recover,不拖垮进程/其他房间。
+func (s *Server) tickRoom(g *Game, dt float64, now time.Time) {
+	locked := false
+	defer func() {
+		if r := recover(); r != nil {
+			if locked {
+				g.mu.Unlock()
+			}
+			s.notePanic(g.mode, fmt.Sprintf("房间 %s tick panic 已恢复: %v", roomNames[g.mode], r))
+		}
+	}()
+	g.mu.Lock()
+	locked = true
+	events := g.step(dt, now)
+	g.mu.Unlock()
+	locked = false
+	for _, ev := range events {
+		g.broadcastEvent(ev, 0)
+	}
+	g.broadcastSnapshot()
+}
+
+// notePanic 记录一次 panic 恢复:计数 + 事件日志 + 服务器日志。
+func (s *Server) notePanic(room, text string) {
+	s.wdMu.Lock()
+	s.wdPanics++
+	s.wdMu.Unlock()
+	log.Printf("看门狗: %s", text)
+	s.recordEvent(room, "panic", text)
+}
+
+// watchdogLoop 内层看门狗:每 5 秒检查各房间 tick 是否停滞 >10 秒。
+func (s *Server) watchdogLoop() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case now := <-ticker.C:
+			s.checkWatchdog(now)
+		}
+	}
+}
+
+// checkWatchdog 一次停滞检查(可单测):停滞房间重置世界状态并记事件。
+// 用 TryLock 避免房间锁被卡死时看门狗自己也挂住。
+func (s *Server) checkWatchdog(now time.Time) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.notePanic("", fmt.Sprintf("看门狗检查 panic 已恢复: %v", r))
+		}
+	}()
+	s.wdMu.Lock()
+	s.wdChecks++
+	s.wdLastCheckAt = now
+	s.wdMu.Unlock()
+	for _, mode := range []string{modeExtraction, modeTeam5v5, modeSurvival} {
+		g := s.rooms[mode]
+		if !g.mu.TryLock() {
+			continue // 锁被占用(可能正 tick),下轮再看
+		}
+		stalled := now.Sub(g.lastTickAt) > 10*time.Second
+		if stalled {
+			g.recoverRoomLocked()
+			g.lastTickAt = now
+		}
+		g.mu.Unlock()
+		if stalled {
+			text := fmt.Sprintf("看门狗: %s 房间 tick 停滞超过 10 秒,已重置房间世界状态", roomNames[mode])
+			s.wdMu.Lock()
+			s.wdRecoveries++
+			s.wdLastRecover = text
+			s.wdMu.Unlock()
+			log.Printf("%s", text)
+			s.recordEvent(mode, "watchdog", text)
+		}
+	}
+}
+
+// recoverRoomLocked 看门狗恢复:重置房间世界(敌人/物资/比分/波次/玩家状态)。须持有 g.mu。
+func (g *Game) recoverRoomLocked() {
+	g.resetRoomLocked()
+	if g.mode == modeExtraction {
+		for _, e := range g.enemies {
+			e.X, e.Z = e.SpawnX, e.SpawnZ
+			e.HP, e.Alive, e.State, e.AggroID = e.MaxHP, true, "patrol", 0
+			g.pickWaypoint(e)
+		}
+		for _, c := range g.crates {
+			c.Opened = false
+		}
+		g.cratesResetA = time.Time{}
+	}
+	for _, p := range g.players {
+		p.HP, p.Alive, p.Extracted = playerMaxHP, true, false
+		p.RespawnAt = time.Time{}
 	}
 }
 
@@ -1239,6 +1439,15 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
 		s.handleWS(w, r)
 	})
+	mux.HandleFunc("/admin", func(w http.ResponseWriter, r *http.Request) {
+		s.serveAdmin(w, r)
+	})
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		s.handleStatus(w, r)
+	})
+	mux.HandleFunc("/api/admin/login", func(w http.ResponseWriter, r *http.Request) {
+		s.handleAdminLogin(w, r)
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if s.serveWeb(w, r) {
 			return // web/ 网页版托管已处理
@@ -1247,22 +1456,441 @@ func (s *Server) handler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		var sb strings.Builder
-		total := 0
-		for _, mode := range []string{modeExtraction, modeTeam5v5, modeSurvival} {
-			g := s.rooms[mode]
-			g.mu.Lock()
-			online := len(g.players)
-			total += online
-			fmt.Fprintf(&sb, "%s 房间: %d 人 (tick %d)\n", mode, online, g.tick)
-			g.mu.Unlock()
-		}
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprintf(w, "《真实火线》联机服务端 v2.0.0 (协议 v%d)\n在线玩家: %d\n%s运行时长: %s\nWebSocket: /ws\n健康检查: /health\n",
-			protocolVersion, total, sb.String(), time.Since(s.startedAt).Round(time.Second))
+		s.serveAdmin(w, r) // 无网页版时根路径就是后端管理 UI
 	})
 	return mux
 }
+
+// ---------------------------------------------------------------------------
+// 后端管理 UI:/admin 页面 + /api/status + /api/admin/login
+// 公开概览不含玩家名单;完整数据(玩家列表/事件日志)需进服密码登录换 token。
+// 不泄露密码哈希与玩家 IP。UI 内嵌单文件,无外部 CDN/字体/图片。
+// ---------------------------------------------------------------------------
+
+var roomNames = map[string]string{
+	modeExtraction: "搜打撤",
+	modeTeam5v5:    "团队竞技 5V5",
+	modeSurvival:   "生存波次",
+}
+
+type roomStatus struct {
+	Mode         string `json:"mode"`
+	Name         string `json:"name"`
+	Players      int    `json:"players"`
+	EnemiesAlive int    `json:"enemies_alive"`
+	EnemiesTotal int    `json:"enemies_total"`
+	CratesOpened int    `json:"crates_opened"`
+	CratesTotal  int    `json:"crates_total"`
+	ScoreBlue    int    `json:"score_blue"`
+	ScoreRed     int    `json:"score_red"`
+	TargetScore  int    `json:"target_score"`
+	Wave         int    `json:"wave"`
+	Tick         int64  `json:"tick"`
+	LastTickMs   int64  `json:"last_tick_ms_ago"`
+}
+
+// watchdogStatus 内层看门狗状态(/api/status 公开字段)。
+type watchdogStatus struct {
+	Checks      int64  `json:"checks"`
+	Recoveries  int64  `json:"recoveries"`
+	Panics      int64  `json:"panics"`
+	LastCheckMs int64  `json:"last_check_ms_ago"`
+	LastRecover string `json:"last_recovery,omitempty"`
+	Goroutines  int    `json:"goroutines"`
+	MemoryMB    int64  `json:"memory_mb"`
+	Healthy     bool   `json:"healthy"`
+}
+
+type playerStatus struct {
+	ID        int    `json:"id"`
+	Name      string `json:"name"`
+	Room      string `json:"room"`
+	RoomName  string `json:"room_name"`
+	Team      string `json:"team,omitempty"`
+	HP        int    `json:"hp"`
+	Alive     bool   `json:"alive"`
+	Extracted bool   `json:"extracted"`
+	Kills     int    `json:"kills"`
+	Deaths    int    `json:"deaths"`
+	Coins     int    `json:"coins"`
+}
+
+type statusResponse struct {
+	OK            bool           `json:"ok"`
+	Server        string         `json:"server"`
+	Version       string         `json:"version"`
+	Protocol      int            `json:"protocol"`
+	StartedAt     int64          `json:"started_at"`
+	UptimeSec     int64          `json:"uptime_sec"`
+	TotalPlayers  int            `json:"total_players"`
+	Authenticated bool           `json:"authenticated"`
+	Rooms         []roomStatus   `json:"rooms"`
+	Watchdog      watchdogStatus `json:"watchdog"`
+	Players       []playerStatus `json:"players,omitempty"`
+	Events        []adminEvent   `json:"events,omitempty"`
+}
+
+func (s *Server) buildStatus(full bool) statusResponse {
+	resp := statusResponse{
+		OK: true, Server: "真实火线", Version: "2.0.0",
+		Protocol: protocolVersion, StartedAt: s.startedAt.Unix(),
+		UptimeSec: int64(time.Since(s.startedAt).Seconds()), Authenticated: full,
+	}
+	for _, mode := range []string{modeExtraction, modeTeam5v5, modeSurvival} {
+		g := s.rooms[mode]
+		g.mu.Lock()
+		rs := roomStatus{
+			Mode: mode, Name: roomNames[mode], Players: len(g.players),
+			EnemiesTotal: len(g.enemies), CratesTotal: len(g.crates),
+			ScoreBlue: g.scoreBlue, ScoreRed: g.scoreRed,
+			TargetScore: targetScore, Wave: g.wave, Tick: g.tick,
+			LastTickMs: time.Since(g.lastTickAt).Milliseconds(),
+		}
+		for _, e := range g.enemies {
+			if e.Alive {
+				rs.EnemiesAlive++
+			}
+		}
+		for _, c := range g.crates {
+			if c.Opened {
+				rs.CratesOpened++
+			}
+		}
+		resp.TotalPlayers += rs.Players
+		resp.Rooms = append(resp.Rooms, rs)
+		if full {
+			ids := make([]int, 0, len(g.players))
+			for id := range g.players {
+				ids = append(ids, id)
+			}
+			sort.Ints(ids)
+			for _, id := range ids {
+				p := g.players[id]
+				resp.Players = append(resp.Players, playerStatus{
+					ID: p.ID, Name: p.Name, Room: mode, RoomName: roomNames[mode],
+					Team: p.Team, HP: p.HP, Alive: p.Alive, Extracted: p.Extracted,
+					Kills: p.Kills, Deaths: p.Deaths, Coins: p.Coins,
+				})
+			}
+		}
+		g.mu.Unlock()
+	}
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	s.wdMu.Lock()
+	resp.Watchdog = watchdogStatus{
+		Checks: s.wdChecks, Recoveries: s.wdRecoveries, Panics: s.wdPanics,
+		LastRecover: s.wdLastRecover, Goroutines: runtime.NumGoroutine(),
+		MemoryMB: int64(mem.Alloc / 1024 / 1024), Healthy: true,
+	}
+	if !s.wdLastCheckAt.IsZero() {
+		resp.Watchdog.LastCheckMs = time.Since(s.wdLastCheckAt).Milliseconds()
+	}
+	s.wdMu.Unlock()
+	for _, rs := range resp.Rooms {
+		if rs.LastTickMs > 10000 {
+			resp.Watchdog.Healthy = false
+		}
+	}
+	if full {
+		if resp.Players == nil {
+			resp.Players = []playerStatus{}
+		}
+		s.adminMu.Lock()
+		resp.Events = append([]adminEvent(nil), s.eventLog...)
+		s.adminMu.Unlock()
+		// 最新在前
+		for i, j := 0, len(resp.Events)-1; i < j; i, j = i+1, j-1 {
+			resp.Events[i], resp.Events[j] = resp.Events[j], resp.Events[i]
+		}
+	}
+	return resp
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// validAdminToken 校验 Authorization: Bearer <token>,过期即删。
+func (s *Server) validAdminToken(r *http.Request) bool {
+	tok := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	if tok == "" {
+		return false
+	}
+	s.adminMu.Lock()
+	defer s.adminMu.Unlock()
+	exp, ok := s.adminTokens[tok]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(s.adminTokens, tok)
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.buildStatus(s.validAdminToken(r)))
+}
+
+// handleAdminLogin 进服密码换短期 token(2 小时,内存)。密码只校验哈希。
+func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || !checkPassword(body.Password) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "密码错误"})
+		return
+	}
+	raw := make([]byte, 32)
+	if _, err := cryptorand.Read(raw); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "internal error"})
+		return
+	}
+	tok := hex.EncodeToString(raw)
+	s.adminMu.Lock()
+	now := time.Now()
+	for t, exp := range s.adminTokens { // 顺手清过期
+		if now.After(exp) {
+			delete(s.adminTokens, t)
+		}
+	}
+	s.adminTokens[tok] = now.Add(2 * time.Hour)
+	s.adminMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "token": tok, "expires_in": 7200})
+}
+
+func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = io.WriteString(w, adminHTML)
+}
+
+// adminHTML 后端管理页(内嵌单文件,无外部资源)。
+const adminHTML = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>真实火线 · 后端管理</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--bg:#0d1117;--panel:#161c26;--panel2:#1c2432;--line:#2a3446;--text:#e8edf5;--muted:#8b98ad;--amber:#f5a623;--orange:#ff7a1a;--green:#2ecc71;--yellow:#f1c40f;--red:#e74c3c;--blue:#4da3ff}
+body{background:radial-gradient(1100px 520px at 50% -120px,#24314a 0%,var(--bg) 60%);color:var(--text);font-family:"PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif;min-height:100vh;padding:22px 16px 40px}
+.wrap{max-width:1120px;margin:0 auto}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-bottom:18px}
+.logo{width:52px;height:52px;border-radius:14px;background:linear-gradient(145deg,var(--orange),var(--amber));display:flex;align-items:center;justify-content:center;font-size:27px;font-weight:900;color:#1a1206;box-shadow:0 8px 24px rgba(255,122,26,.35)}
+h1{font-size:30px;letter-spacing:1px}
+h1 small{display:block;font-size:14px;color:var(--muted);font-weight:500;letter-spacing:2px;margin-top:2px}
+.pills{margin-left:auto;display:flex;flex-wrap:wrap;gap:8px}
+.pill{background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:7px 14px;font-size:14px;color:var(--muted)}
+.pill b{color:var(--text);font-size:15px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--green);margin-right:6px;box-shadow:0 0 8px var(--green)}
+.dot.bad{background:var(--red);box-shadow:0 0 8px var(--red)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-bottom:14px}
+.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:0 10px 28px rgba(0,0,0,.35)}
+.card h2{font-size:19px;margin-bottom:12px;display:flex;align-items:center;gap:8px}
+.card h2 .tag{margin-left:auto;font-size:12px;color:var(--amber);border:1px solid rgba(245,166,35,.5);padding:2px 9px;border-radius:999px;font-weight:600}
+.big{font-size:42px;font-weight:800;line-height:1}
+.big small{font-size:15px;color:var(--muted);font-weight:500}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;margin-top:14px}
+.stat{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.05);border-radius:10px;padding:9px 12px}
+.stat .k{font-size:12px;color:var(--muted);letter-spacing:1px}
+.stat .v{font-size:19px;font-weight:700;margin-top:2px}
+.bar{height:8px;background:#0a0e14;border-radius:99px;overflow:hidden;margin-top:6px}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--orange),var(--amber));border-radius:99px;transition:width .5s}
+.score{display:flex;align-items:center;justify-content:center;gap:16px;font-size:40px;font-weight:800;margin:6px 0 2px}
+.score .blue{color:var(--blue)}.score .red{color:#ff6b5e}.score .vs{font-size:16px;color:var(--muted)}
+.wd-row{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.05);font-size:15px}
+.wd-row:last-child{border-bottom:none}
+.lamp{width:12px;height:12px;border-radius:50%;flex:none}
+.lamp.g{background:var(--green);box-shadow:0 0 9px var(--green)}
+.lamp.y{background:var(--yellow);box-shadow:0 0 9px var(--yellow)}
+.lamp.r{background:var(--red);box-shadow:0 0 9px var(--red)}
+.wd-row .sub{margin-left:auto;color:var(--muted);font-size:13px;text-align:right}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th{text-align:left;color:var(--muted);font-size:12px;letter-spacing:1px;padding:8px 8px;border-bottom:1px solid var(--line)}
+td{padding:10px 8px;border-bottom:1px solid rgba(255,255,255,.05);vertical-align:middle}
+tr:last-child td{border-bottom:none}
+.hpbar{width:90px;height:7px;background:#0a0e14;border-radius:99px;overflow:hidden;display:inline-block;vertical-align:middle;margin-right:7px}
+.hpbar i{display:block;height:100%;background:var(--green)}
+.badge{font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.badge.on{color:var(--green);border-color:rgba(46,204,113,.5)}
+.badge.off{color:var(--red);border-color:rgba(231,76,60,.5)}
+.empty{color:var(--muted);text-align:center;padding:26px 0;font-size:15px}
+.events{max-height:340px;overflow:auto}
+.ev{display:flex;gap:10px;padding:8px 2px;border-bottom:1px solid rgba(255,255,255,.05);font-size:14px;align-items:baseline}
+.ev:last-child{border-bottom:none}
+.ev time{color:var(--muted);font-size:12px;flex:none;font-variant-numeric:tabular-nums}
+.ev .room{flex:none;font-size:12px;color:var(--amber)}
+.login{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.login input{flex:1;min-width:200px;background:#0a0e14;border:1px solid var(--line);border-radius:11px;color:var(--text);font-size:17px;padding:13px 15px;outline:none}
+.login input:focus{border-color:var(--amber)}
+button{background:linear-gradient(145deg,var(--orange),var(--amber));border:none;border-radius:11px;color:#1a1206;font-size:16px;font-weight:800;padding:13px 26px;cursor:pointer}
+button:active{transform:scale(.98)}
+.err{color:var(--red);font-size:14px;width:100%}
+.note{color:var(--muted);font-size:13px;margin-top:10px;line-height:1.6}
+footer{color:var(--muted);text-align:center;font-size:13px;margin-top:20px}
+@media(max-width:640px){h1{font-size:24px}.pills{margin-left:0}.big{font-size:34px}th:nth-child(4),td:nth-child(4){display:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div class="logo">火</div>
+  <h1>真实火线<small>后端管理 · REALISTIC FPS SERVER</small></h1>
+  <div class="pills">
+    <span class="pill"><span class="dot" id="onlineDot"></span><b id="onlineText">连接中…</b></span>
+    <span class="pill">版本 <b id="ver">-</b></span>
+    <span class="pill">运行时长 <b id="uptime">-</b></span>
+    <span class="pill">在线玩家 <b id="total">0</b></span>
+  </div>
+</header>
+
+<div class="grid" id="rooms"></div>
+
+<div class="grid">
+  <div class="card">
+    <h2>🛡 看门狗<span class="tag" id="wdTag">内层守护</span></h2>
+    <div id="watchdog"></div>
+    <div class="note" id="wdNote"></div>
+  </div>
+  <div class="card" id="loginCard">
+    <h2>🔐 管理员登录</h2>
+    <div class="login">
+      <input type="password" id="pwd" placeholder="输入进服密码查看玩家与事件详情" autocomplete="current-password">
+      <button id="loginBtn">登录</button>
+      <div class="err" id="loginErr"></div>
+    </div>
+    <div class="note">未登录时只显示公开概览（房间人数与状态）。登录后可看玩家列表与最近事件，凭证 2 小时有效。</div>
+  </div>
+</div>
+
+<div class="card" style="margin-bottom:14px">
+  <h2>👥 玩家列表<span class="tag" id="playerTag">需登录</span></h2>
+  <div id="players"><div class="empty">登录后显示在线玩家详情</div></div>
+</div>
+
+<div class="card">
+  <h2>📜 最近事件<span class="tag">最近 100 条</span></h2>
+  <div class="events" id="events"><div class="empty">登录后显示加入 / 击杀 / 撤离 / 看门狗恢复等事件</div></div>
+</div>
+
+<footer>每 2 秒自动刷新 · 《真实火线》联机服务端</footer>
+</div>
+<script>
+var token=sessionStorage.getItem('adminToken')||'';
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function fmtUptime(sec){sec=Math.max(0,sec|0);var d=sec/86400|0,h=sec%86400/3600|0,m=sec%3600/60|0,s=sec%60;if(d)return d+'天 '+h+'时 '+m+'分';if(h)return h+'时 '+m+'分 '+s+'秒';if(m)return m+'分 '+s+'秒';return s+'秒'}
+function lamp(ms){return ms>10000?'r':(ms>2000?'y':'g')}
+function roomCard(r){
+  var extra='';
+  if(r.mode==='extraction'){
+    var pct=r.crates_total?Math.round((r.crates_total-r.crates_opened)/r.crates_total*100):0;
+    extra='<div class="stat"><div class="k">物资箱剩余</div><div class="v">'+(r.crates_total-r.crates_opened)+' / '+r.crates_total+'</div><div class="bar"><i style="width:'+pct+'%"></i></div></div>'
+      +'<div class="stat"><div class="k">撤离点</div><div class="v">南侧 (0, 44)</div></div>';
+  }else if(r.mode==='team5v5'){
+    extra='<div style="grid-column:1/-1"><div class="score"><span class="blue">'+r.score_blue+'</span><span class="vs">蓝队 VS 红队 · 先到 '+r.target_score+' 分</span><span class="red">'+r.score_red+'</span></div></div>';
+  }else{
+    extra='<div class="stat"><div class="k">当前波次</div><div class="v">第 '+r.wave+' 波</div></div>'
+      +'<div class="stat"><div class="k">本波敌人</div><div class="v">'+r.enemies_alive+' 存活</div></div>';
+  }
+  return '<div class="card"><h2>'+esc(r.name)+'<span class="tag">tick '+r.tick+'</span></h2>'
+    +'<div class="big">'+r.players+' <small>名玩家在线</small></div>'
+    +'<div class="stats">'
+    +'<div class="stat"><div class="k">敌人存活</div><div class="v">'+r.enemies_alive+' / '+r.enemies_total+'</div></div>'
+    +'<div class="stat"><div class="k">房间心跳</div><div class="v">'+(r.last_tick_ms_ago<1000?'正常':(r.last_tick_ms_ago/1000).toFixed(1)+' 秒前')+'</div></div>'
+    +extra+'</div></div>';
+}
+function renderWatchdog(d){
+  var wd=d.watchdog||{},rooms=d.rooms||[];
+  var worst=0;rooms.forEach(function(r){worst=Math.max(worst,r.last_tick_ms_ago||0)});
+  var rows='';
+  rows+='<div class="wd-row"><span class="lamp '+lamp(worst)+'"></span>房间 tick 心跳<span class="sub">最慢 '+(worst<1000?'正常':(worst/1000).toFixed(1)+' 秒')+'</span></div>';
+  rows+='<div class="wd-row"><span class="lamp '+(wd.panics>0?'y':'g')+'"></span>panic 恢复<span class="sub">已恢复 '+(wd.panics||0)+' 次</span></div>';
+  rows+='<div class="wd-row"><span class="lamp '+(wd.healthy?'g':'r')+'"></span>健康检查<span class="sub">已检查 '+(wd.checks||0)+' 次</span></div>';
+  rows+='<div class="wd-row"><span class="lamp '+(wd.recoveries>0?'y':'g')+'"></span>停滞自动恢复<span class="sub">已恢复 '+(wd.recoveries||0)+' 次</span></div>';
+  rows+='<div class="wd-row"><span class="lamp g"></span>进程资源<span class="sub">goroutine '+(wd.goroutines||0)+' · 内存 '+(wd.memory_mb||0)+' MB</span></div>';
+  document.getElementById('watchdog').innerHTML=rows;
+  document.getElementById('wdTag').textContent=wd.healthy?'全部正常':'异常';
+  document.getElementById('wdNote').textContent=wd.last_recovery?('最近恢复：'+wd.last_recovery):'每 5 秒检查三房间心跳，停滞超过 10 秒自动重置该房间；单个连接或房间 panic 不影响整个进程。';
+}
+function renderPlayers(d){
+  var el=document.getElementById('players');
+  document.getElementById('playerTag').textContent=d.authenticated?((d.players||[]).length+' 人'):'需登录';
+  if(!d.authenticated){el.innerHTML='<div class="empty">登录后显示在线玩家详情</div>';return}
+  if(!d.players||!d.players.length){el.innerHTML='<div class="empty">当前没有玩家在线</div>';return}
+  var h='<table><tr><th>玩家</th><th>房间</th><th>血量</th><th>状态</th><th>击杀</th><th>死亡</th><th>金币</th></tr>';
+  d.players.forEach(function(p){
+    var hp=Math.max(0,Math.min(100,p.hp));
+    var st=p.extracted?'<span class="badge on">已撤离</span>':(p.alive?'<span class="badge on">存活</span>':'<span class="badge off">阵亡</span>');
+    h+='<tr><td><b>'+esc(p.name)+'</b>'+(p.team?' <span class="badge">蓝队</span>':'')+'</td><td>'+esc(p.room_name)+'</td>'
+      +'<td><span class="hpbar"><i style="width:'+hp+'%;background:'+(hp>50?'var(--green)':hp>25?'var(--yellow)':'var(--red)')+'"></i></span>'+p.hp+'</td>'
+      +'<td>'+st+'</td><td>'+p.kills+'</td><td>'+p.deaths+'</td><td>'+p.coins+'</td></tr>';
+  });
+  el.innerHTML=h+'</table>';
+}
+var roomNames={extraction:'搜打撤',team5v5:'团队竞技',survival:'生存波次','':'系统'};
+function renderEvents(d){
+  var el=document.getElementById('events');
+  if(!d.authenticated){el.innerHTML='<div class="empty">登录后显示加入 / 击杀 / 撤离 / 看门狗恢复等事件</div>';return}
+  if(!d.events||!d.events.length){el.innerHTML='<div class="empty">暂无事件</div>';return}
+  el.innerHTML=d.events.map(function(e){
+    var t=new Date(e.time*1000);
+    var hh=('0'+t.getHours()).slice(-2)+':'+('0'+t.getMinutes()).slice(-2)+':'+('0'+t.getSeconds()).slice(-2);
+    return '<div class="ev"><time>'+hh+'</time><span class="room">'+esc(roomNames[e.room]||e.room)+'</span><span>'+esc(e.text)+'</span></div>';
+  }).join('');
+}
+function refresh(){
+  var headers=token?{'Authorization':'Bearer '+token}:{};
+  fetch('/api/status',{headers:headers}).then(function(r){return r.json()}).then(function(d){
+    document.getElementById('onlineDot').className='dot';
+    document.getElementById('onlineText').textContent='服务器在线';
+    document.getElementById('ver').textContent='v'+d.version+' · 协议 v'+d.protocol;
+    document.getElementById('uptime').textContent=fmtUptime(d.uptime_sec);
+    document.getElementById('total').textContent=d.total_players;
+    document.getElementById('rooms').innerHTML=(d.rooms||[]).map(roomCard).join('');
+    renderWatchdog(d);renderPlayers(d);renderEvents(d);
+    if(d.authenticated){document.getElementById('loginCard').style.display='none'}
+    else if(token){token='';sessionStorage.removeItem('adminToken');document.getElementById('loginCard').style.display=''}
+  }).catch(function(){
+    document.getElementById('onlineDot').className='dot bad';
+    document.getElementById('onlineText').textContent='连接失败';
+  });
+}
+function login(){
+  var pwd=document.getElementById('pwd').value;
+  var err=document.getElementById('loginErr');err.textContent='';
+  fetch('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pwd})})
+  .then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d}})})
+  .then(function(x){
+    if(x.ok&&x.d.token){token=x.d.token;sessionStorage.setItem('adminToken',token);document.getElementById('pwd').value='';refresh()}
+    else{err.textContent='密码错误，请重试'}
+  }).catch(function(){err.textContent='网络错误，请重试'});
+}
+document.getElementById('loginBtn').addEventListener('click',login);
+document.getElementById('pwd').addEventListener('keydown',function(e){if(e.key==='Enter')login()});
+refresh();setInterval(refresh,2000);
+</script>
+</body>
+</html>
+`
 
 // webMIME 静态资源 MIME(覆盖 Godot 网页导出产物)。
 var webMIME = map[string]string{
@@ -1383,6 +2011,11 @@ type welcomeMsg struct {
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.notePanic("", fmt.Sprintf("玩家连接处理 panic 已恢复: %v", rec))
+		}
+	}()
 	c, err := upgrade(w, r)
 	if err != nil {
 		log.Printf("ws upgrade 失败 (%s): %v", r.RemoteAddr, err)

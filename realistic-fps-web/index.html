@@ -148,9 +148,14 @@ const engine = new Engine(GODOT_CONFIG);
 		initializing = false;
 	}
 
+	// Single-threaded export (GODOT_THREADS_ENABLED=false) does not need
+	// SharedArrayBuffer/cross-origin isolation, and audio has a dummy
+	// fallback when AudioWorklet is unavailable, so the game also runs
+	// over plain HTTP. Drop only the Secure Context complaint; every
+	// other feature check (WebGL2, Fetch, ...) still applies.
 	const missing = Engine.getMissingFeatures({
 		threads: GODOT_THREADS_ENABLED,
-	});
+	}).filter((feature) => !feature.startsWith('Secure Context'));
 
 	if (missing.length !== 0) {
 		if (GODOT_CONFIG['serviceWorker'] && GODOT_CONFIG['ensureCrossOriginIsolationHeaders'] && 'serviceWorker' in navigator) {

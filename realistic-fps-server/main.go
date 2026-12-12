@@ -1,10 +1,15 @@
-// 《真实火线》联机服务端 v2.0.0:单文件、只用 Go 标准库。
+// 《真实火线》联机服务端 v3.0.0:单文件、只用 Go 标准库。
 //
 // 部署目标:Altare(Go 1.25,go run 启动),监听 0.0.0.0:$PORT(缺省 26100)。
-// 协议 v2:WebSocket(RFC 6455 手写实现,见文件后半部分)+ JSON 文本帧。
-// join 需带进服密码(服务端只存 SHA-256 哈希校验)与 mode;三个模式
-// (extraction 搜打撤 / team5v5 团队竞技 / survival 生存波次)各是一个
-// 独立房间/世界,互不干扰。同目录有 web/index.html 时静态托管网页版。
+// 协议 v3:WebSocket(RFC 6455 手写实现,见文件后半部分)+ JSON 文本帧。
+// join 不再需要进服密码(password 字段忽略,兼容旧客户端),但必须带滑块
+// 验证码 token(captcha_token,purpose=join,见 /api/captcha);可带 map
+// 选图(warehouse/port/mountain):空房间由首个加入者定图,有人时跟随房间
+// 现有地图,welcome 回包带实际 map。三个模式(extraction 搜打撤 /
+// team5v5 团队竞技 / survival 生存波次)各是一个独立房间/世界,互不干扰。
+// 管理员登录用独立管理员密码(只存 SHA-256 哈希)+ purpose=admin 验证码。
+// 服务器压力评分 >= 阈值(缺省 85)或人数达上限时 join 回 busy 拒绝。
+// 同目录有 web/index.html 时静态托管网页版。
 // 坐标系:x 东、z 南,地图 x∈[-60,60]、z∈[-50,50],地面 y=0。
 // 玩家 y 为眼睛高度(约 1.7),敌人 y=0(脚底)。yaw 采用 Godot 约定:
 // yaw=0 朝 -z(北),朝向向量 = (-sin(yaw), -cos(yaw))(xz 平面)。
@@ -15,6 +20,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	cryptorand "crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -25,6 +31,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"log"
 	"math"
@@ -51,28 +60,28 @@ const (
 	mapMinX, mapMaxX = -60.0, 60.0
 	mapMinZ, mapMaxZ = -50.0, 50.0
 
-	eyeHeight     = 1.7
-	playerMaxHP   = 100
-	enemyMaxHP    = 100
-	enemyRadius   = 0.5
-	enemyHeight   = 1.8
-	headshotY     = 1.55 // 命中点 y 高于此为爆头,伤害 x2
-	enemyPatrol   = 1.6  // m/s
-	enemyChase    = 3.4  // m/s
-	enemySight    = 35.0 // 发现玩家距离
-	enemyShootRng = 22.0 // 停下射击距离
-	enemyRespawn  = 20 * time.Second
-	playerRespawn = 5 * time.Second
-	crateReset    = 60 * time.Second
-	extractX      = 0.0
-	extractZ      = 44.0
-	extractRadius = 4.0
-	lootRadius    = 4.0
-	maxPlayers    = 32
-	tickInterval  = 100 * time.Millisecond // 10Hz 模拟 + snapshot 广播
+	eyeHeight       = 1.7
+	playerMaxHP     = 100
+	enemyMaxHP      = 100
+	enemyRadius     = 0.5
+	playerRadius    = 0.4 // 玩家碰撞圆半径(位置校验推挤用)
+	enemyHeight     = 1.8
+	headshotY       = 1.55 // 命中点 y 高于此为爆头,伤害 x2
+	enemyPatrol     = 1.6  // m/s
+	enemyChase      = 3.4  // m/s
+	enemySight      = 35.0 // 发现玩家距离
+	enemyShootRng   = 22.0 // 停下射击距离
+	enemyRespawn    = 20 * time.Second
+	playerRespawn   = 5 * time.Second
+	crateReset      = 60 * time.Second
+	extractRadius   = 4.0
+	lootRadius      = 4.0
+	maxPlayers      = 32                     // 单房间人数上限
+	maxTotalPlayers = 64                     // 全服总人数上限(达上限 join 回 busy)
+	tickInterval    = 100 * time.Millisecond // 10Hz 模拟 + snapshot 广播
 
-	// v2 协议与模式
-	protocolVersion = 2
+	// v3 协议与模式
+	protocolVersion = 3
 	modeExtraction  = "extraction"
 	modeTeam5v5     = "team5v5"
 	modeSurvival    = "survival"
@@ -83,15 +92,16 @@ const (
 	survivalBaseHP = 80 // 第 N 波敌人血量 = survivalBaseHP + 20*N
 )
 
-// serverPasswordSHA256 进服密码的 SHA-256 哈希(十六进制小写),明文不入代码。
-// 环境变量 SERVER_PASSWORD_SHA256 可覆盖(测试注入临时密码哈希用)。
-const serverPasswordSHA256 = "02d285e211b4aba3522bc413fda4a558427c5d0fad2c63de86303bfb06bb40a6"
+// adminPasswordHash 管理员密码的 SHA-256 哈希(十六进制小写),明文不入代码、
+// 不入日志。环境变量 ADMIN_PASSWORD_HASH 可覆盖(测试注入临时哈希用)。
+// v3 起进服不再需要密码,此哈希仅用于 /api/admin/login。
+const adminPasswordHash = "f211bdadf5971810db35cf8219cb82c41e3061785c77bbd7db382896b2cee8a7"
 
-// checkPassword 校验进服密码:SHA-256(password) 十六进制小写与期望哈希比对。
-func checkPassword(password string) bool {
-	expected := strings.ToLower(strings.TrimSpace(os.Getenv("SERVER_PASSWORD_SHA256")))
+// checkAdminPassword 校验管理员密码:SHA-256(password) 十六进制小写与期望哈希比对。
+func checkAdminPassword(password string) bool {
+	expected := strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_PASSWORD_HASH")))
 	if expected == "" {
-		expected = serverPasswordSHA256
+		expected = adminPasswordHash
 	}
 	sum := sha256.Sum256([]byte(password))
 	got := fmt.Sprintf("%x", sum)
@@ -111,40 +121,188 @@ func normalizeMode(m string) (string, bool) {
 	return "", false
 }
 
-// building 建筑矩形(x1,z1)-(x2,z2)。敌人/出生点/物资箱不放进内部。
+// building 建筑矩形(x1,z1)-(x2,z2)。敌人/出生点/物资箱不放进内部,
+// 敌人移动与玩家位置做圆 vs AABB 碰撞,不能穿墙。
 type building struct {
 	name   string
 	x1, z1 float64
 	x2, z2 float64
 }
 
-var buildings = []building{
-	{"仓库A", -40, -35, -16, -15},
-	{"仓库B", 14, -38, 42, -18},
-	{"厂房", -12, -8, 16, 10},
-	{"办公楼", 28, 8, 48, 28},
-	{"小屋", -48, 12, -32, 26},
+// mapDef 一张地图的静态布局:建筑、敌人出生点、物资箱、撤离点。
+// 撤离点三图统一南侧 (0,44)(均在建筑外),客户端按图建场景时一致。
+type mapDef struct {
+	id             string
+	name           string // 中文名(管理页/status 展示)
+	buildings      []building
+	enemySpawns    [][2]float64
+	cratePositions [][2]float64
+	extractX       float64
+	extractZ       float64
 }
 
-// enemySpawns 12 个敌人固定出生点,分散在地图中北部,均在建筑外。
-var enemySpawns = [][2]float64{
-	{-50, -40}, {-28, -42}, {-5, -30}, {5, -42},
-	{28, -45}, {50, -30}, {-52, -5}, {-22, -5},
-	{22, -2}, {52, 2}, {-20, 20}, {-5, -18},
+// inside 点是否在该图任一建筑矩形内(pad 为外扩边距)。
+func (m *mapDef) inside(x, z, pad float64) bool {
+	for _, b := range m.buildings {
+		if x > b.x1-pad && x < b.x2+pad && z > b.z1-pad && z < b.z2+pad {
+			return true
+		}
+	}
+	return false
 }
 
-// cratePositions 10 个物资箱固定位置,开阔处/贴墙边,均在建筑外。
-var cratePositions = [][2]float64{
-	{-41, -25}, // 仓库A 西墙外
-	{-15, -25}, // 仓库A 东墙外
-	{28, -17},  // 仓库B 南墙外
-	{43, -28},  // 仓库B 东墙外
-	{-13, 0},   // 厂房西墙外
-	{17, 0},    // 厂房东墙外
-	{0, 11},    // 厂房南墙外
-	{27, 18},   // 办公楼西墙外
-	{38, 29},   // 办公楼南墙外
-	{-31, 19},  // 小屋东墙外
+const (
+	mapWarehouse = "warehouse"
+	mapPort      = "port"
+	mapMountain  = "mountain"
+)
+
+// mapDefs 三张地图。warehouse 为原有工业仓储布局;port/mountain 建筑
+// AABB 按 v3 共享契约,出生点/物资箱均在建筑外(测试逐点校验)。
+var mapDefs = map[string]*mapDef{
+	mapWarehouse: {
+		id: mapWarehouse, name: "工业仓储",
+		buildings: []building{
+			{"仓库A", -40, -35, -16, -15},
+			{"仓库B", 14, -38, 42, -18},
+			{"厂房", -12, -8, 16, 10},
+			{"办公楼", 28, 8, 48, 28},
+			{"小屋", -48, 12, -32, 26},
+		},
+		enemySpawns: [][2]float64{
+			{-50, -40}, {-28, -42}, {-5, -30}, {5, -42},
+			{28, -45}, {50, -30}, {-52, -5}, {-22, -5},
+			{22, -2}, {52, 2}, {-20, 20}, {-5, -18},
+		},
+		cratePositions: [][2]float64{
+			{-41, -25}, // 仓库A 西墙外
+			{-15, -25}, // 仓库A 东墙外
+			{28, -17},  // 仓库B 南墙外
+			{43, -28},  // 仓库B 东墙外
+			{-13, 0},   // 厂房西墙外
+			{17, 0},    // 厂房东墙外
+			{0, 11},    // 厂房南墙外
+			{27, 18},   // 办公楼西墙外
+			{38, 29},   // 办公楼南墙外
+			{-31, 19},  // 小屋东墙外
+		},
+		extractX: 0, extractZ: 44,
+	},
+	mapPort: {
+		id: mapPort, name: "港口码头",
+		buildings: []building{
+			{"集装箱区A", -40, -30, -24, -18},
+			{"仓库棚B", -12, -32, 4, -20},
+			{"集装箱区C", 16, -30, 34, -16},
+			{"码头仓库D", -44, -6, -28, 6},
+			{"海关楼E", -8, -8, 10, 4},
+			{"集装箱区F", 22, -4, 40, 10},
+			{"仓库棚G", -36, 18, -18, 30},
+			{"调度楼H", -4, 16, 14, 28},
+			{"集装箱区I", 26, 20, 44, 34},
+		},
+		enemySpawns: [][2]float64{
+			{-50, -40}, {-18, -42}, {10, -42}, {44, -40},
+			{-50, -16}, {-18, -14}, {12, -12}, {48, -12},
+			{-50, 14}, {-14, 12}, {18, 14}, {50, 16},
+		},
+		cratePositions: [][2]float64{
+			{-42, -24}, {-22, -24}, {6, -26}, {36, -23}, {-26, 0},
+			{12, -2}, {20, 3}, {-16, 24}, {16, 22}, {24, 27},
+		},
+		extractX: 0, extractZ: 44,
+	},
+	mapMountain: {
+		id: mapMountain, name: "山地哨所",
+		buildings: []building{
+			{"哨塔区A", -38, -28, -22, -14},
+			{"营房B", -6, -30, 8, -18},
+			{"弹药库C", 24, -26, 38, -12},
+			{"哨所D", -42, -2, -26, 10},
+			{"指挥所E", -2, -6, 12, 6},
+			{"营房F", 28, 2, 42, 14},
+			{"哨塔区G", -30, 20, -14, 32},
+			{"营房H", 6, 18, 22, 30},
+		},
+		enemySpawns: [][2]float64{
+			{-50, -40}, {-14, -42}, {16, -42}, {48, -38},
+			{-50, -14}, {-14, -12}, {18, -10}, {50, -6},
+			{-50, 16}, {-18, 14}, {24, 16}, {50, 24},
+		},
+		cratePositions: [][2]float64{
+			{-40, -21}, {-20, -21}, {-8, -24}, {10, -24}, {22, -19},
+			{40, -19}, {-24, 4}, {14, 0}, {26, 8}, {-12, 26},
+		},
+		extractX: 0, extractZ: 44,
+	},
+}
+
+// normalizeMap 地图 id 是否合法;空字符串按缺省 warehouse 处理(兼容旧客户端)。
+func normalizeMap(m string) (string, bool) {
+	switch strings.TrimSpace(m) {
+	case "", mapWarehouse:
+		return mapWarehouse, true
+	case mapPort:
+		return mapPort, true
+	case mapMountain:
+		return mapMountain, true
+	}
+	return "", false
+}
+
+// resolveCircle 把圆心 (x,z)、半径 r 的圆推出所有建筑 AABB(贴墙滑动的
+// 基础):与建筑重叠时沿最近点方向推到边缘;圆心深入内部时推到最近的边外。
+// 只推到刚好不重叠,不额外弹飞。迭代两轮处理相邻建筑夹角。
+func resolveCircle(m *mapDef, x, z, r float64) (float64, float64) {
+	for iter := 0; iter < 3; iter++ {
+		moved := false
+		for _, b := range m.buildings {
+			cx := clamp(x, b.x1, b.x2)
+			cz := clamp(z, b.z1, b.z2)
+			dx, dz := x-cx, z-cz
+			d2 := dx*dx + dz*dz
+			if d2 >= r*r {
+				continue
+			}
+			moved = true
+			if d2 > 1e-12 {
+				d := math.Sqrt(d2)
+				x, z = cx+dx/d*r, cz+dz/d*r
+			} else {
+				// 圆心在建筑内部(含边界):推到最近的边外 r 处
+				left, right := x-b.x1, b.x2-x
+				top, bottom := z-b.z1, b.z2-z
+				switch min4(left, right, top, bottom) {
+				case left:
+					x = b.x1 - r
+				case right:
+					x = b.x2 + r
+				case top:
+					z = b.z1 - r
+				default:
+					z = b.z2 + r
+				}
+			}
+		}
+		if !moved {
+			break
+		}
+	}
+	return clamp(x, mapMinX+r, mapMaxX-r), clamp(z, mapMinZ+r, mapMaxZ-r)
+}
+
+func min4(a, b, c, d float64) float64 {
+	m := a
+	if b < m {
+		m = b
+	}
+	if c < m {
+		m = c
+	}
+	if d < m {
+		m = d
+	}
+	return m
 }
 
 var lootItems = []string{"医疗包", "弹药箱", "防弹插板", "金条", "电子元件", "军用口粮"}
@@ -202,6 +360,8 @@ type Crate struct {
 type Game struct {
 	mu           sync.Mutex
 	mode         string
+	mapID        string  // 房间当前地图(空房间由首个加入者定图)
+	def          *mapDef // mapID 对应的静态布局
 	tick         int64
 	players      map[int]*Player
 	enemies      []*Enemy
@@ -226,33 +386,56 @@ type Game struct {
 func newGame(mode string) *Game {
 	g := &Game{
 		mode:       mode,
+		mapID:      mapWarehouse,
+		def:        mapDefs[mapWarehouse],
 		players:    make(map[int]*Player),
 		nextID:     1,
 		startedAt:  time.Now(),
 		lastTickAt: time.Now(),
 	}
-	switch mode {
+	g.rebuildWorldLocked()
+	return g
+}
+
+// rebuildWorldLocked 按当前地图重建世界:敌人/物资箱位置避开该图建筑。
+// team5v5 重建 AI 阵容,survival 回到第 1 波,extraction 12 敌人+10 物资箱。
+// 须持有 g.mu 或初始化期。
+func (g *Game) rebuildWorldLocked() {
+	g.cratesResetA = time.Time{}
+	switch g.mode {
 	case modeTeam5v5:
+		g.enemies = nil
+		g.crates = nil
 		g.ensureTeamAILocked() // 无玩家时蓝红各 5 个 AI 先打着,玩家进来替换蓝队 AI
 	case modeSurvival:
-		g.wave = 1
+		g.crates = nil
 		g.spawnWaveLocked(1)
 	default: // extraction
-		for i, s := range enemySpawns {
+		g.enemies = nil
+		for i, sp := range g.def.enemySpawns {
+			x, z := resolveCircle(g.def, sp[0], sp[1], enemyRadius)
 			e := &Enemy{
-				ID: i, SpawnX: s[0], SpawnZ: s[1], X: s[0], Z: s[1],
+				ID: i, SpawnX: x, SpawnZ: z, X: x, Z: z,
 				HP: enemyMaxHP, MaxHP: enemyMaxHP, Alive: true, State: "patrol",
 				ShootCD: 0.5 + rand.Float64()*0.7,
 			}
 			g.pickWaypoint(e)
 			g.enemies = append(g.enemies, e)
 		}
-		g.nextEnemyID = len(enemySpawns)
-		for i, p := range cratePositions {
-			g.crates = append(g.crates, &Crate{ID: i, X: p[0], Z: p[1]})
+		g.nextEnemyID = len(g.def.enemySpawns)
+		g.crates = nil
+		for i, cp := range g.def.cratePositions {
+			g.crates = append(g.crates, &Crate{ID: i, X: cp[0], Z: cp[1]})
 		}
 	}
-	return g
+}
+
+// setMapLocked 切换房间地图并按新图重置世界(空房间首个加入者定图时调用)。
+// 须持有 g.mu。
+func (g *Game) setMapLocked(mapID string) {
+	g.mapID = mapID
+	g.def = mapDefs[mapID]
+	g.rebuildWorldLocked()
 }
 
 // teamSpawn team5v5 队伍出生点:蓝队南侧(z=40)、红队北侧(z=-44),横向排开。
@@ -279,6 +462,7 @@ func (g *Game) ensureTeamAILocked() {
 	spawn := func(team string) {
 		slot := count(team)
 		x, z := teamSpawn(team, slot)
+		x, z = resolveCircle(g.def, x, z, enemyRadius)
 		e := &Enemy{
 			ID: g.nextEnemyID, Team: team,
 			Name:   fmt.Sprintf("%sAI%d", map[string]string{"blue": "蓝队", "red": "红队"}[team], slot+1),
@@ -341,12 +525,10 @@ func (g *Game) spawnWaveLocked(wave int) {
 	g.enemies = nil
 	hp := waveEnemyHP(wave)
 	for i := 0; i < waveEnemyCount(wave); i++ {
-		s := enemySpawns[i%len(enemySpawns)]
-		x := clamp(s[0]+(rand.Float64()*6-3), mapMinX+1, mapMaxX-1)
-		z := clamp(s[1]+(rand.Float64()*6-3), mapMinZ+1, mapMaxZ-1)
-		if insideBuilding(x, z, 0.5) {
-			x, z = s[0], s[1]
-		}
+		sp := g.def.enemySpawns[i%len(g.def.enemySpawns)]
+		x := clamp(sp[0]+(rand.Float64()*6-3), mapMinX+1, mapMaxX-1)
+		z := clamp(sp[1]+(rand.Float64()*6-3), mapMinZ+1, mapMaxZ-1)
+		x, z = resolveCircle(g.def, x, z, enemyRadius)
 		e := &Enemy{
 			ID: g.nextEnemyID, SpawnX: x, SpawnZ: z, X: x, Z: z,
 			HP: hp, MaxHP: hp, Alive: true, State: "patrol",
@@ -369,7 +551,9 @@ func (g *Game) enemiesLeftLocked() int {
 	return n
 }
 
-// resetRoomLocked 房间无人时新玩家进来先重置对局状态,避免接手残局。须持有 g.mu。
+// resetRoomLocked 房间无人时新玩家进来先重置对局状态,避免接手残局。
+// extraction 按当前地图重建敌人/物资箱;team5v5 清比分回出生点;
+// survival 回第 1 波。须持有 g.mu。
 func (g *Game) resetRoomLocked() {
 	switch g.mode {
 	case modeTeam5v5:
@@ -377,6 +561,8 @@ func (g *Game) resetRoomLocked() {
 		g.resetTeamPositionsLocked()
 	case modeSurvival:
 		g.spawnWaveLocked(1)
+	default:
+		g.rebuildWorldLocked()
 	}
 }
 
@@ -392,6 +578,7 @@ func (g *Game) resetTeamPositionsLocked() []map[string]any {
 	for _, id := range ids {
 		p := g.players[id]
 		p.X, p.Z = teamSpawn("blue", slot)
+		p.X, p.Z = resolveCircle(g.def, p.X, p.Z, playerRadius)
 		slot++
 		p.Y = eyeHeight
 		p.Yaw = 0
@@ -413,6 +600,7 @@ func (g *Game) resetTeamPositionsLocked() []map[string]any {
 			e.SpawnX, e.SpawnZ = teamSpawn("blue", blueSlot)
 			blueSlot++
 		}
+		e.SpawnX, e.SpawnZ = resolveCircle(g.def, e.SpawnX, e.SpawnZ, enemyRadius)
 		e.X, e.Z = e.SpawnX, e.SpawnZ
 		e.HP = e.MaxHP
 		e.Alive = true
@@ -450,16 +638,6 @@ func (g *Game) checkMatchEndLocked() []map[string]any {
 	return events
 }
 
-// insideBuilding 点是否在任一建筑矩形内(pad 为外扩边距)。
-func insideBuilding(x, z, pad float64) bool {
-	for _, b := range buildings {
-		if x > b.x1-pad && x < b.x2+pad && z > b.z1-pad && z < b.z2+pad {
-			return true
-		}
-	}
-	return false
-}
-
 func clamp(v, lo, hi float64) float64 {
 	if v < lo {
 		return lo
@@ -479,9 +657,10 @@ func yawFacing(dx, dz float64) float64 {
 	return math.Atan2(-dx, -dz)
 }
 
-// randomSpawn 地图南侧出生区随机点(撤离点以北,建筑外)。
-func randomSpawn() (float64, float64) {
-	return -12 + rand.Float64()*24, 34 + rand.Float64()*4
+// randomSpawn 该图南侧出生区随机点(撤离点以北,经碰撞推挤保证建筑外)。
+func randomSpawn(m *mapDef) (float64, float64) {
+	x, z := -12+rand.Float64()*24, 34+rand.Float64()*4
+	return resolveCircle(m, x, z, playerRadius)
 }
 
 func cleanName(s string) string {
@@ -593,24 +772,38 @@ func event(kind string, fields map[string]any) map[string]any {
 	return ev
 }
 
-// addPlayer 注册玩家。满员返回 nil。welcome 由调用方入队后置 ready。
+// addPlayer 注册玩家(缺省地图,内部测试用)。满员返回 nil。
 func (g *Game) addPlayer(name string, c *Conn) *Player {
+	return g.addPlayerMap(name, c, mapWarehouse)
+}
+
+// addPlayerMap 注册玩家并处理选图:房间为空时请求的合法地图成为房间地图
+// 并按该图重置世界;房间有人时忽略请求、用房间现有地图(调用方从
+// welcome.map 告知客户端)。满员返回 nil。welcome 由调用方入队后置 ready。
+func (g *Game) addPlayerMap(name string, c *Conn, reqMap string) *Player {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if len(g.players) >= maxPlayers {
 		return nil
 	}
 	if len(g.players) == 0 {
-		g.resetRoomLocked() // 空房间新开局,不接手上一局残局
+		// 空房间新开局:首个加入者定图(同图也重置,不接手上一局残局)
+		if reqMap != g.mapID {
+			g.setMapLocked(reqMap) // 已按新图重建世界
+			g.scoreBlue, g.scoreRed = 0, 0
+		} else {
+			g.resetRoomLocked()
+		}
 	}
 	if name == "" {
 		name = fmt.Sprintf("玩家%d", g.nextID)
 	}
-	x, z := randomSpawn()
+	x, z := randomSpawn(g.def)
 	team := ""
 	if g.mode == modeTeam5v5 {
 		team = "blue"
 		x, z = teamSpawn("blue", len(g.players))
+		x, z = resolveCircle(g.def, x, z, playerRadius)
 	}
 	p := &Player{
 		ID: g.nextID, Name: name, Team: team,
@@ -626,7 +819,7 @@ func (g *Game) addPlayer(name string, c *Conn) *Player {
 	if g.mode == modeTeam5v5 {
 		g.ensureTeamAILocked() // 玩家顶替一个蓝队 AI
 	}
-	log.Printf("玩家加入: %s (id=%d, mode=%s), 当前房间在线 %d", p.Name, p.ID, g.mode, len(g.players))
+	log.Printf("玩家加入: %s (id=%d, mode=%s, map=%s), 当前房间在线 %d", p.Name, p.ID, g.mode, g.mapID, len(g.players))
 	return p
 }
 
@@ -658,7 +851,9 @@ func (g *Game) markReady(id int) {
 // 客户端消息处理(位置/射击/拾取/撤离)
 // ---------------------------------------------------------------------------
 
-// handleState 位置以客户端为准,只钳制在地图范围内;hp 以服务端为准,忽略。
+// handleState 位置以客户端为准,钳制在地图范围内并做当前地图建筑碰撞:
+// 新位置深入建筑内部时推回边缘(防穿墙作弊);只推到刚好贴墙,正常延迟下
+// 的轻微压墙只产生小幅修正,不会把正常玩家弹飞。hp 以服务端为准,忽略。
 // 死亡/已撤离期间忽略位置更新,防止尸体移动、撤离后漂移。
 func (g *Game) handleState(id int, m *clientMsg) {
 	g.mu.Lock()
@@ -667,9 +862,10 @@ func (g *Game) handleState(id int, m *clientMsg) {
 	if !ok || !p.Alive {
 		return
 	}
-	p.X = clamp(m.X, mapMinX, mapMaxX)
+	x := clamp(m.X, mapMinX, mapMaxX)
+	z := clamp(m.Z, mapMinZ, mapMaxZ)
+	p.X, p.Z = resolveCircle(g.def, x, z, playerRadius)
 	p.Y = clamp(m.Y, 0, 10)
-	p.Z = clamp(m.Z, mapMinZ, mapMaxZ)
 	p.Yaw = m.Yaw
 	p.Pitch = clamp(m.Pitch, -1.55, 1.55)
 }
@@ -912,7 +1108,7 @@ func (g *Game) handleLoot(id int, crateID int) {
 func (g *Game) handleExtract(id int) {
 	g.mu.Lock()
 	p, ok := g.players[id]
-	if g.mode != modeExtraction || !ok || !p.Alive || distXZ(p.X, p.Z, extractX, extractZ) > extractRadius {
+	if g.mode != modeExtraction || !ok || !p.Alive || distXZ(p.X, p.Z, g.def.extractX, g.def.extractZ) > extractRadius {
 		g.mu.Unlock()
 		return
 	}
@@ -935,7 +1131,7 @@ func (g *Game) pickWaypoint(e *Enemy) {
 		r := 8 + rand.Float64()*7
 		x := clamp(e.SpawnX+math.Cos(ang)*r, mapMinX+1, mapMaxX-1)
 		z := clamp(e.SpawnZ+math.Sin(ang)*r, mapMinZ+1, mapMaxZ-1)
-		if !insideBuilding(x, z, 1) {
+		if !g.def.inside(x, z, 1) {
 			e.WaypointX, e.WaypointZ, e.HasWP = x, z, true
 			return
 		}
@@ -943,25 +1139,41 @@ func (g *Game) pickWaypoint(e *Enemy) {
 	e.WaypointX, e.WaypointZ, e.HasWP = e.SpawnX, e.SpawnZ, true
 }
 
-// moveEnemy 朝目标移动一步;下一步进建筑则尝试沿单轴滑动,都不行返回 false(被挡)。
-func moveEnemy(e *Enemy, tx, tz, speed, dt float64) bool {
+// moveEnemy 朝目标移动一步,做当前地图建筑 AABB 碰撞(圆 vs AABB):
+// 先沿 x、再沿 z 分轴移动并推挤,斜向撞墙时沿墙滑动;正对墙面被完全挡住
+// 时沿墙面切向绕行(方向取目标所在一侧,目标正对时按敌人 id 定向,避免
+// 抖动),不穿墙、不卡死。返回是否产生了有效移动(巡逻被挡时换路点)。
+func (g *Game) moveEnemy(e *Enemy, tx, tz, speed, dt float64) bool {
+	// 起点先推出建筑(出生/复活/地图切换后的保险)
+	e.X, e.Z = resolveCircle(g.def, e.X, e.Z, enemyRadius)
 	dx, dz := tx-e.X, tz-e.Z
 	d := math.Hypot(dx, dz)
 	if d < 1e-6 {
 		return true
 	}
 	step := math.Min(speed*dt, d)
-	nx, nz := e.X+dx/d*step, e.Z+dz/d*step
-	nx = clamp(nx, mapMinX+0.5, mapMaxX-0.5)
-	nz = clamp(nz, mapMinZ+0.5, mapMaxZ-0.5)
-	switch {
-	case !insideBuilding(nx, nz, 0.5):
-		e.X, e.Z = nx, nz
-	case !insideBuilding(nx, e.Z, 0.5):
-		e.X = nx
-	case !insideBuilding(e.X, nz, 0.5):
-		e.Z = nz
-	default:
+	ux, uz := dx/d, dz/d
+	startX, startZ := e.X, e.Z
+	// 分轴移动 + 推挤 = 贴墙滑动
+	e.X, e.Z = resolveCircle(g.def, e.X+ux*step, e.Z, enemyRadius)
+	e.X, e.Z = resolveCircle(g.def, e.X, e.Z+uz*step, enemyRadius)
+	moved := distXZ(startX, startZ, e.X, e.Z)
+	if moved < step*0.35 && d > step {
+		// 正对墙面基本没动:沿切向绕行
+		px, pz := -uz, ux // 期望方向的垂直方向
+		sign := 1.0
+		if dot := (tx-e.X)*px + (tz-e.Z)*pz; dot < 0 {
+			sign = -1
+		} else if dot == 0 && e.ID%2 == 1 {
+			sign = -1
+		}
+		nx, nz := resolveCircle(g.def, e.X+px*sign*step, e.Z+pz*sign*step, enemyRadius)
+		if distXZ(e.X, e.Z, nx, nz) > step*0.3 {
+			e.X, e.Z = nx, nz
+			moved = distXZ(startX, startZ, e.X, e.Z)
+		}
+	}
+	if moved < 1e-4 {
 		return false
 	}
 	e.Yaw = yawFacing(dx, dz)
@@ -1046,8 +1258,9 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 		if !p.Alive && !p.RespawnAt.IsZero() && !now.Before(p.RespawnAt) {
 			if g.mode == modeTeam5v5 {
 				p.X, p.Z = teamSpawn("blue", p.ID)
+				p.X, p.Z = resolveCircle(g.def, p.X, p.Z, playerRadius)
 			} else {
-				p.X, p.Z = randomSpawn()
+				p.X, p.Z = randomSpawn(g.def)
 			}
 			p.Y = eyeHeight
 			p.HP = playerMaxHP
@@ -1067,7 +1280,7 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 		if !e.Alive {
 			// survival 波次内不复活(RespawnAt 为零值);其余模式到时回出生点满血
 			if g.mode != modeSurvival && !e.RespawnAt.IsZero() && !now.Before(e.RespawnAt) {
-				e.X, e.Z = e.SpawnX, e.SpawnZ
+				e.X, e.Z = resolveCircle(g.def, e.SpawnX, e.SpawnZ, enemyRadius)
 				e.HP = e.MaxHP
 				e.Alive = true
 				e.State = "patrol"
@@ -1103,13 +1316,13 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 		case target != nil:
 			e.State = "chase"
 			e.ShootCD = math.Max(e.ShootCD-dt, 0.3) // 进入射程后别立刻开火
-			moveEnemy(e, target.x, target.z, enemyChase, dt)
+			g.moveEnemy(e, target.x, target.z, enemyChase, dt)
 		default:
 			e.State = "patrol"
 			if !e.HasWP || distXZ(e.X, e.Z, e.WaypointX, e.WaypointZ) < 1 {
 				g.pickWaypoint(e)
 			}
-			if !moveEnemy(e, e.WaypointX, e.WaypointZ, enemyPatrol, dt) {
+			if !g.moveEnemy(e, e.WaypointX, e.WaypointZ, enemyPatrol, dt) {
 				g.pickWaypoint(e) // 被建筑挡住,换路点绕行
 			}
 		}
@@ -1159,6 +1372,7 @@ type snapshotCrate struct {
 type snapshotMsg struct {
 	T            string `json:"t"`
 	Mode         string `json:"mode"`
+	Map          string `json:"map"` // 房间实际地图 id
 	Tick         int64  `json:"tick"`
 	PlayersCount int    `json:"players_count"`
 	// team5v5 模式状态(指针+omitempty:0 分也照常输出,其他模式不出现)
@@ -1179,6 +1393,7 @@ func (g *Game) snapshotLocked() snapshotMsg {
 	msg := snapshotMsg{
 		T:            "snapshot",
 		Mode:         g.mode,
+		Map:          g.mapID,
 		Tick:         g.tick,
 		PlayersCount: len(g.players),
 		Players:      make([]snapshotPlayer, 0, len(g.players)),
@@ -1254,6 +1469,17 @@ type Server struct {
 	eventLog    []adminEvent
 	adminTokens map[string]time.Time
 
+	// 压力评分:tick 平均耗时 EMA + 繁忙阈值 + 测试注入钩子
+	pressureMu       sync.Mutex
+	tickAvgMs        float64
+	busyThreshold    float64
+	pressureOverride *float64 // 非 nil 时压力分固定为此值(仅测试注入)
+
+	// 滑块验证码:挑战与一次性 token(内存,过期清理)
+	captchaMu  sync.Mutex
+	challenges map[string]*captchaChallenge
+	capTokens  map[string]*captchaToken
+
 	// 内层看门狗:tick 停滞检测 + panic 恢复计数
 	wdMu          sync.Mutex
 	wdChecks      int64
@@ -1278,10 +1504,20 @@ func newServer() *Server {
 			modeTeam5v5:    newGame(modeTeam5v5),
 			modeSurvival:   newGame(modeSurvival),
 		},
-		webDir:      "web",
-		startedAt:   time.Now(),
-		done:        make(chan struct{}),
-		adminTokens: make(map[string]time.Time),
+		webDir:        "web",
+		startedAt:     time.Now(),
+		done:          make(chan struct{}),
+		adminTokens:   make(map[string]time.Time),
+		busyThreshold: defaultBusyThreshold,
+		challenges:    make(map[string]*captchaChallenge),
+		capTokens:     make(map[string]*captchaToken),
+	}
+	if v := strings.TrimSpace(os.Getenv("PRESSURE_BUSY_THRESHOLD")); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 100 {
+			s.busyThreshold = f
+		} else {
+			log.Printf("PRESSURE_BUSY_THRESHOLD 无效 (%q),使用缺省 %.0f", v, defaultBusyThreshold)
+		}
 	}
 	for _, g := range s.rooms {
 		g.onEvent = s.recordEvent
@@ -1328,6 +1564,17 @@ func (s *Server) run() {
 
 // tickRoom 推进一个房间一 tick;panic 被 recover,不拖垮进程/其他房间。
 func (s *Server) tickRoom(g *Game, dt float64, now time.Time) {
+	tickStart := time.Now()
+	defer func() {
+		ms := float64(time.Since(tickStart).Microseconds()) / 1000
+		s.pressureMu.Lock()
+		if s.tickAvgMs == 0 {
+			s.tickAvgMs = ms
+		} else {
+			s.tickAvgMs = s.tickAvgMs*0.9 + ms*0.1 // EMA
+		}
+		s.pressureMu.Unlock()
+	}()
 	locked := false
 	defer func() {
 		if r := recover(); r != nil {
@@ -1448,6 +1695,12 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/admin/login", func(w http.ResponseWriter, r *http.Request) {
 		s.handleAdminLogin(w, r)
 	})
+	mux.HandleFunc("/api/captcha", func(w http.ResponseWriter, r *http.Request) {
+		s.handleCaptcha(w, r)
+	})
+	mux.HandleFunc("/api/captcha/verify", func(w http.ResponseWriter, r *http.Request) {
+		s.handleCaptchaVerify(w, r)
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if s.serveWeb(w, r) {
 			return // web/ 网页版托管已处理
@@ -1462,8 +1715,451 @@ func (s *Server) handler() http.Handler {
 }
 
 // ---------------------------------------------------------------------------
+// 服务器压力评分(0-100)与繁忙拒绝
+// ---------------------------------------------------------------------------
+
+// defaultBusyThreshold 压力分达到此值时 join 回 busy 拒绝新玩家。
+// 环境变量 PRESSURE_BUSY_THRESHOLD 可覆盖(0<值<=100)。
+const defaultBusyThreshold = 85.0
+
+// pressureStatus /api/status 的 pressure 字段。
+type pressureStatus struct {
+	Score      float64 `json:"score"`      // 0-100 综合分
+	Level      string  `json:"level"`      // low|medium|high|critical
+	Players    int     `json:"players"`    // 全服在线玩家
+	TickMs     float64 `json:"tick_ms"`    // 单房间 tick 平均耗时(EMA)
+	Goroutines int     `json:"goroutines"` // 当前 goroutine 数
+	MemMB      float64 `json:"mem_mb"`     // 进程堆内存 MB
+	Busy       bool    `json:"busy"`       // 分数达阈值或人数达上限
+}
+
+// pressureScore 纯函数综合分,各分项归一化加权(总权重 100):
+//   - 在线玩家 35 分:总人数 / maxTotalPlayers(64) 封顶
+//   - tick 耗时 30 分:单房间 tick 平均 ms / 40ms 封顶(tick 间隔 100ms,
+//     单房间吃掉 40ms 已属重载)
+//   - goroutine 15 分:(数量-20 基线)/480 封顶(约 500 个满分)
+//   - 内存 20 分:堆内存 MB / 512 封顶
+//
+// 任一输入增大分数单调不减,结果钳制 0-100。
+func pressureScore(players int, tickMs float64, goroutines int, memMB float64) float64 {
+	clamp01 := func(v float64) float64 { return clamp(v, 0, 1) }
+	score := clamp01(float64(players)/maxTotalPlayers)*35 +
+		clamp01(tickMs/40)*30 +
+		clamp01(float64(goroutines-20)/480)*15 +
+		clamp01(memMB/512)*20
+	return clamp(score, 0, 100)
+}
+
+func pressureLevel(score float64) string {
+	switch {
+	case score >= 85:
+		return "critical"
+	case score >= 65:
+		return "high"
+	case score >= 40:
+		return "medium"
+	default:
+		return "low"
+	}
+}
+
+// currentPressure 计算当前压力。totalPlayers 由调用方传入(避免重复锁房间)。
+func (s *Server) currentPressure(totalPlayers int) pressureStatus {
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	memMB := float64(mem.Alloc) / 1024 / 1024
+	goroutines := runtime.NumGoroutine()
+	s.pressureMu.Lock()
+	tickMs := s.tickAvgMs
+	threshold := s.busyThreshold
+	override := s.pressureOverride
+	s.pressureMu.Unlock()
+	score := pressureScore(totalPlayers, tickMs, goroutines, memMB)
+	if override != nil {
+		score = clamp(*override, 0, 100)
+	}
+	return pressureStatus{
+		Score:      math.Round(score*10) / 10,
+		Level:      pressureLevel(score),
+		Players:    totalPlayers,
+		TickMs:     math.Round(tickMs*100) / 100,
+		Goroutines: goroutines,
+		MemMB:      math.Round(memMB*10) / 10,
+		Busy:       score >= threshold || totalPlayers >= maxTotalPlayers,
+	}
+}
+
+// setPressureOverride 测试钩子:注入固定压力分(nil 恢复真实计算)。
+func (s *Server) setPressureOverride(score *float64) {
+	s.pressureMu.Lock()
+	s.pressureOverride = score
+	s.pressureMu.Unlock()
+}
+
+// totalPlayers 全服在线人数(三房间求和)。
+func (s *Server) totalPlayers() int {
+	n := 0
+	for _, g := range s.rooms {
+		g.mu.Lock()
+		n += len(g.players)
+		g.mu.Unlock()
+	}
+	return n
+}
+
+// playerCount 房间当前人数。
+func (g *Game) playerCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.players)
+}
+
+// ---------------------------------------------------------------------------
+// 滑块验证码:程序化生成背景图+拼图块,服务端校验位置后发一次性 token。
+//
+// 协议:
+//   GET  /api/captcha?purpose=join|admin
+//        -> {id, bg_png_b64, piece_png_b64, piece_y, width, height,
+//            piece_width, piece_height}
+//        piece_y 为拼图块上边缘 / 背景高(0..1);缺口 x 不出现在响应里
+//        (仅环境变量 CAPTCHA_TEST_MODE=1 时额外返回 gap_x 供无头集成,
+//        部署时切勿设置)。
+//   POST /api/captcha/verify {id, x}
+//        x 为拼图块左边缘 / 背景宽(0..1),与缺口左边缘归一化坐标比对,
+//        容差 ±0.03。成功 -> {ok:true, token};失败 -> {ok:false, error}。
+//        挑战 2 分钟过期,失败 3 次作废,成功即作废(重放拒绝);
+//        token 一次性、5 分钟过期、绑定 purpose(join/admin 不互通)。
+// ---------------------------------------------------------------------------
+
+const (
+	captchaPurposeJoin  = "join"
+	captchaPurposeAdmin = "admin"
+
+	captchaWidth        = 320
+	captchaHeight       = 160
+	captchaPieceSize    = 48
+	captchaTolerance    = 0.03
+	captchaChallengeTTL = 2 * time.Minute
+	captchaTokenTTL     = 5 * time.Minute
+	captchaMaxAttempts  = 3
+	captchaMaxStored    = 10000 // 挑战+token 存储上限,防刷爆内存
+)
+
+type captchaChallenge struct {
+	purpose  string
+	gapX     float64 // 缺口左边缘归一化坐标(0..1),不下发客户端
+	expires  time.Time
+	attempts int
+}
+
+type captchaToken struct {
+	purpose string
+	expires time.Time
+}
+
+func randomHex(n int) (string, error) {
+	raw := make([]byte, n)
+	if _, err := cryptorand.Read(raw); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw), nil
+}
+
+// cleanupCaptchaLocked 清理过期挑战/token。须持有 captchaMu。
+func (s *Server) cleanupCaptchaLocked(now time.Time) {
+	for id, ch := range s.challenges {
+		if now.After(ch.expires) {
+			delete(s.challenges, id)
+		}
+	}
+	for tok, t := range s.capTokens {
+		if now.After(t.expires) {
+			delete(s.capTokens, tok)
+		}
+	}
+}
+
+// inPieceShape 拼图块形状掩码(48x48):圆角方块主体 + 右侧圆形凸钮。
+func inPieceShape(x, y int) bool {
+	// 右侧凸钮:圆心 (40,24) 半径 7
+	if dx, dy := x-40, y-24; dx*dx+dy*dy <= 49 {
+		return true
+	}
+	// 主体:x∈[0,40], y∈[4,44],四角圆角半径 6
+	if x < 0 || x > 40 || y < 4 || y > 44 {
+		return false
+	}
+	corners := [][2]int{{6, 10}, {34, 10}, {6, 38}, {34, 38}}
+	if (x < 6 || x > 34) && (y < 10 || y > 38) {
+		for _, c := range corners {
+			if dx, dy := x-c[0], y-c[1]; dx*dx+dy*dy <= 36 {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func isPieceEdge(x, y int) bool {
+	if !inPieceShape(x, y) {
+		return false
+	}
+	return !inPieceShape(x-1, y) || !inPieceShape(x+1, y) ||
+		!inPieceShape(x, y-1) || !inPieceShape(x, y+1)
+}
+
+// blendPixel 把颜色 c 以 alpha(0..1) 叠到 img 的 (x,y) 上。
+func blendPixel(img *image.RGBA, x, y int, c color.RGBA, alpha float64) {
+	if x < 0 || y < 0 || x >= captchaWidth || y >= captchaHeight {
+		return
+	}
+	i := img.PixOffset(x, y)
+	for ch := 0; ch < 3; ch++ {
+		src := []uint8{c.R, c.G, c.B}[ch]
+		img.Pix[i+ch] = uint8(float64(img.Pix[i+ch])*(1-alpha) + float64(src)*alpha)
+	}
+	img.Pix[i+3] = 255
+}
+
+// renderCaptchaImages 程序化生成背景图(纹理图案+缺口暗色轮廓)与拼图块图
+// (缺口处原图裁剪,形状外透明)。gapX/gapY 为缺口左上角像素坐标。
+func renderCaptchaImages(gapX, gapY int) (bgPNG, piecePNG []byte, err error) {
+	// 随机配色:深色渐变底 + 亮色图案,保证缺口/拼图块可辨认
+	palettes := [][3]color.RGBA{
+		{{24, 42, 84, 255}, {64, 120, 180, 255}, {245, 166, 35, 255}},
+		{{18, 64, 52, 255}, {44, 140, 110, 255}, {250, 210, 90, 255}},
+		{{64, 28, 72, 255}, {130, 70, 160, 255}, {90, 220, 220, 255}},
+		{{84, 36, 24, 255}, {180, 90, 50, 255}, {120, 210, 250, 255}},
+		{{30, 34, 48, 255}, {90, 110, 150, 255}, {255, 122, 26, 255}},
+	}
+	pal := palettes[rand.Intn(len(palettes))]
+	bg := image.NewRGBA(image.Rect(0, 0, captchaWidth, captchaHeight))
+	for y := 0; y < captchaHeight; y++ {
+		for x := 0; x < captchaWidth; x++ {
+			t := float64(x+y) / float64(captchaWidth+captchaHeight)
+			i := bg.PixOffset(x, y)
+			bg.Pix[i] = uint8(float64(pal[0].R)*(1-t) + float64(pal[1].R)*t)
+			bg.Pix[i+1] = uint8(float64(pal[0].G)*(1-t) + float64(pal[1].G)*t)
+			bg.Pix[i+2] = uint8(float64(pal[0].B)*(1-t) + float64(pal[1].B)*t)
+			bg.Pix[i+3] = 255
+		}
+	}
+	// 随机圆/矩形/斜线纹理
+	for n := 0; n < 26; n++ {
+		c := pal[rand.Intn(3)]
+		alpha := 0.18 + rand.Float64()*0.3
+		switch rand.Intn(3) {
+		case 0: // 圆
+			cx, cy, r := rand.Intn(captchaWidth), rand.Intn(captchaHeight), 10+rand.Intn(42)
+			for y := cy - r; y <= cy+r; y++ {
+				for x := cx - r; x <= cx+r; x++ {
+					if (x-cx)*(x-cx)+(y-cy)*(y-cy) <= r*r {
+						blendPixel(bg, x, y, c, alpha)
+					}
+				}
+			}
+		case 1: // 矩形
+			x0, y0 := rand.Intn(captchaWidth-40), rand.Intn(captchaHeight-30)
+			w, h := 20+rand.Intn(70), 12+rand.Intn(40)
+			for y := y0; y < y0+h; y++ {
+				for x := x0; x < x0+w; x++ {
+					blendPixel(bg, x, y, c, alpha)
+				}
+			}
+		default: // 斜线
+			x0, y0 := rand.Intn(captchaWidth), rand.Intn(captchaHeight)
+			dx, dy := rand.Intn(121)-60, rand.Intn(81)-40
+			for step := 0; step <= 60; step++ {
+				x, y := x0+dx*step/60, y0+dy*step/60
+				for oy := -1; oy <= 1; oy++ {
+					for ox := -1; ox <= 1; ox++ {
+						blendPixel(bg, x+ox, y+oy, c, alpha+0.15)
+					}
+				}
+			}
+		}
+	}
+	for n := 0; n < 1600; n++ { // 噪点
+		blendPixel(bg, rand.Intn(captchaWidth), rand.Intn(captchaHeight),
+			color.RGBA{255, 255, 255, 255}, rand.Float64()*0.25)
+	}
+
+	// 拼图块:裁剪缺口处原图(画缺口之前),形状外透明,描边
+	piece := image.NewRGBA(image.Rect(0, 0, captchaPieceSize, captchaPieceSize))
+	for y := 0; y < captchaPieceSize; y++ {
+		for x := 0; x < captchaPieceSize; x++ {
+			if !inPieceShape(x, y) {
+				continue
+			}
+			si := bg.PixOffset(gapX+x, gapY+y)
+			di := piece.PixOffset(x, y)
+			copy(piece.Pix[di:di+3], bg.Pix[si:si+3])
+			piece.Pix[di+3] = 255
+			if isPieceEdge(x, y) {
+				piece.Pix[di], piece.Pix[di+1], piece.Pix[di+2] = 255, 255, 255
+			}
+		}
+	}
+	// 缺口:暗色轮廓 + 白色描边
+	for y := 0; y < captchaPieceSize; y++ {
+		for x := 0; x < captchaPieceSize; x++ {
+			if !inPieceShape(x, y) {
+				continue
+			}
+			i := bg.PixOffset(gapX+x, gapY+y)
+			if isPieceEdge(x, y) {
+				bg.Pix[i], bg.Pix[i+1], bg.Pix[i+2] = 240, 244, 250
+			} else {
+				for ch := 0; ch < 3; ch++ {
+					bg.Pix[i+ch] = uint8(float64(bg.Pix[i+ch]) * 0.32)
+				}
+			}
+		}
+	}
+	var bgBuf, pieceBuf bytes.Buffer
+	if err := png.Encode(&bgBuf, bg); err != nil {
+		return nil, nil, err
+	}
+	if err := png.Encode(&pieceBuf, piece); err != nil {
+		return nil, nil, err
+	}
+	return bgBuf.Bytes(), pieceBuf.Bytes(), nil
+}
+
+// newCaptchaChallenge 创建挑战并返回下发内容。gap_x 仅测试模式下发。
+func (s *Server) newCaptchaChallenge(purpose string) (map[string]any, error) {
+	gapX := 60 + rand.Intn(captchaWidth-captchaPieceSize-60-16) // 60..250
+	gapY := 12 + rand.Intn(captchaHeight-captchaPieceSize-24)   // 12..99
+	bgPNG, piecePNG, err := renderCaptchaImages(gapX, gapY)
+	if err != nil {
+		return nil, err
+	}
+	id, err := randomHex(16)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	s.captchaMu.Lock()
+	s.cleanupCaptchaLocked(now)
+	if len(s.challenges)+len(s.capTokens) >= captchaMaxStored {
+		s.captchaMu.Unlock()
+		return nil, errors.New("captcha store full")
+	}
+	s.challenges[id] = &captchaChallenge{
+		purpose: purpose,
+		gapX:    float64(gapX) / captchaWidth,
+		expires: now.Add(captchaChallengeTTL),
+	}
+	s.captchaMu.Unlock()
+
+	resp := map[string]any{
+		"id":            id,
+		"bg_png_b64":    base64.StdEncoding.EncodeToString(bgPNG),
+		"piece_png_b64": base64.StdEncoding.EncodeToString(piecePNG),
+		"piece_y":       float64(gapY) / captchaHeight,
+		"width":         captchaWidth,
+		"height":        captchaHeight,
+		"piece_width":   captchaPieceSize,
+		"piece_height":  captchaPieceSize,
+	}
+	if os.Getenv("CAPTCHA_TEST_MODE") == "1" {
+		// 仅无头集成测试:部署时切勿设置此环境变量
+		resp["gap_x"] = float64(gapX) / captchaWidth
+	}
+	return resp, nil
+}
+
+func (s *Server) handleCaptcha(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	purpose := r.URL.Query().Get("purpose")
+	if purpose != captchaPurposeJoin && purpose != captchaPurposeAdmin {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "purpose 须为 join 或 admin"})
+		return
+	}
+	resp, err := s.newCaptchaChallenge(purpose)
+	if err != nil {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "验证码请求过于频繁,请稍后再试"})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// verifyCaptcha 校验滑块位置:成功作废挑战并签发绑定 purpose 的一次性
+// token;失败计数,达上限作废;过期/不存在/重放一律失败。
+func (s *Server) verifyCaptcha(id string, x float64) (string, bool) {
+	now := time.Now()
+	s.captchaMu.Lock()
+	defer s.captchaMu.Unlock()
+	ch, ok := s.challenges[id]
+	if !ok {
+		return "", false
+	}
+	if now.After(ch.expires) {
+		delete(s.challenges, id)
+		return "", false
+	}
+	if math.Abs(x-ch.gapX) > captchaTolerance {
+		ch.attempts++
+		if ch.attempts >= captchaMaxAttempts {
+			delete(s.challenges, id)
+		}
+		return "", false
+	}
+	delete(s.challenges, id) // 一次性:成功即作废,重放拒绝
+	tok, err := randomHex(32)
+	if err != nil {
+		return "", false
+	}
+	s.capTokens[tok] = &captchaToken{purpose: ch.purpose, expires: now.Add(captchaTokenTTL)}
+	return tok, true
+}
+
+func (s *Server) handleCaptchaVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var body struct {
+		ID string  `json:"id"`
+		X  float64 `json:"x"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil ||
+		body.ID == "" || body.X < 0 || body.X > 1 {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "验证码参数错误"})
+		return
+	}
+	tok, ok := s.verifyCaptcha(body.ID, body.X)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "验证码不正确或已过期,请重试"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "token": tok})
+}
+
+// consumeCaptchaToken 消费一次性 token:须存在、未过期、purpose 匹配;
+// 无论成败,存在的 token 都被删除(防重放/试探)。
+func (s *Server) consumeCaptchaToken(tok, purpose string) bool {
+	if tok == "" {
+		return false
+	}
+	s.captchaMu.Lock()
+	defer s.captchaMu.Unlock()
+	t, ok := s.capTokens[tok]
+	if !ok {
+		return false
+	}
+	delete(s.capTokens, tok)
+	return t.purpose == purpose && !time.Now().After(t.expires)
+}
+
+// ---------------------------------------------------------------------------
 // 后端管理 UI:/admin 页面 + /api/status + /api/admin/login
-// 公开概览不含玩家名单;完整数据(玩家列表/事件日志)需进服密码登录换 token。
+// 公开概览不含玩家名单;完整数据(玩家列表/事件日志)需管理员密码+滑块
+// 验证码登录换 token。
 // 不泄露密码哈希与玩家 IP。UI 内嵌单文件,无外部 CDN/字体/图片。
 // ---------------------------------------------------------------------------
 
@@ -1476,6 +2172,8 @@ var roomNames = map[string]string{
 type roomStatus struct {
 	Mode         string `json:"mode"`
 	Name         string `json:"name"`
+	Map          string `json:"map"`      // 房间实际地图 id
+	MapName      string `json:"map_name"` // 地图中文名
 	Players      int    `json:"players"`
 	EnemiesAlive int    `json:"enemies_alive"`
 	EnemiesTotal int    `json:"enemies_total"`
@@ -1523,6 +2221,7 @@ type statusResponse struct {
 	StartedAt     int64          `json:"started_at"`
 	UptimeSec     int64          `json:"uptime_sec"`
 	TotalPlayers  int            `json:"total_players"`
+	Pressure      pressureStatus `json:"pressure"`
 	Authenticated bool           `json:"authenticated"`
 	Rooms         []roomStatus   `json:"rooms"`
 	Watchdog      watchdogStatus `json:"watchdog"`
@@ -1532,7 +2231,7 @@ type statusResponse struct {
 
 func (s *Server) buildStatus(full bool) statusResponse {
 	resp := statusResponse{
-		OK: true, Server: "真实火线", Version: "2.0.0",
+		OK: true, Server: "真实火线", Version: "3.0.0",
 		Protocol: protocolVersion, StartedAt: s.startedAt.Unix(),
 		UptimeSec: int64(time.Since(s.startedAt).Seconds()), Authenticated: full,
 	}
@@ -1540,7 +2239,8 @@ func (s *Server) buildStatus(full bool) statusResponse {
 		g := s.rooms[mode]
 		g.mu.Lock()
 		rs := roomStatus{
-			Mode: mode, Name: roomNames[mode], Players: len(g.players),
+			Mode: mode, Name: roomNames[mode], Map: g.mapID, MapName: g.def.name,
+			Players:      len(g.players),
 			EnemiesTotal: len(g.enemies), CratesTotal: len(g.crates),
 			ScoreBlue: g.scoreBlue, ScoreRed: g.scoreRed,
 			TargetScore: targetScore, Wave: g.wave, Tick: g.tick,
@@ -1575,6 +2275,7 @@ func (s *Server) buildStatus(full bool) statusResponse {
 		}
 		g.mu.Unlock()
 	}
+	resp.Pressure = s.currentPressure(resp.TotalPlayers)
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	s.wdMu.Lock()
@@ -1641,16 +2342,27 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.buildStatus(s.validAdminToken(r)))
 }
 
-// handleAdminLogin 进服密码换短期 token(2 小时,内存)。密码只校验哈希。
+// handleAdminLogin 管理员密码 + purpose=admin 滑块验证码 token 换短期
+// token(2 小时,内存)。密码只校验哈希;验证码 token 一次性,先消费再验
+// 密码(密码错需重新滑块,防在线爆破)。
 func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
 	var body struct {
-		Password string `json:"password"`
+		Password     string `json:"password"`
+		CaptchaToken string `json:"captcha_token"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || !checkPassword(body.Password) {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式错误"})
+		return
+	}
+	if !s.consumeCaptchaToken(body.CaptchaToken, captchaPurposeAdmin) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "验证码无效或已过期,请重新验证"})
+		return
+	}
+	if !checkAdminPassword(body.Password) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "密码错误"})
 		return
 	}
@@ -1739,6 +2451,17 @@ tr:last-child td{border-bottom:none}
 .ev:last-child{border-bottom:none}
 .ev time{color:var(--muted);font-size:12px;flex:none;font-variant-numeric:tabular-nums}
 .ev .room{flex:none;font-size:12px;color:var(--amber)}
+.pressure-num{font-size:64px;font-weight:900;line-height:1}
+.pressure-bar{height:16px;background:#0a0e14;border-radius:99px;overflow:hidden;margin:14px 0 10px}
+.pressure-bar i{display:block;height:100%;border-radius:99px;transition:width .5s,background .5s}
+.pressure-sub{color:var(--muted);font-size:13px;line-height:1.7}
+.captcha{width:100%;max-width:340px}
+.captcha-stage{position:relative;width:100%;border-radius:11px;overflow:hidden;border:1px solid var(--line);background:#0a0e14;line-height:0}
+.captcha-stage img.bg{width:100%;display:block}
+.captcha-stage img.piece{position:absolute;left:0;filter:drop-shadow(0 2px 6px rgba(0,0,0,.6))}
+.captcha-row{display:flex;align-items:center;gap:10px;margin-top:10px}
+.captcha-row input[type=range]{flex:1;accent-color:var(--amber);height:28px}
+.captcha-row button{padding:8px 14px;font-size:14px}
 .login{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 .login input{flex:1;min-width:200px;background:#0a0e14;border:1px solid var(--line);border-radius:11px;color:var(--text);font-size:17px;padding:13px 15px;outline:none}
 .login input:focus{border-color:var(--amber)}
@@ -1763,6 +2486,19 @@ footer{color:var(--muted);text-align:center;font-size:13px;margin-top:20px}
   </div>
 </header>
 
+<div class="grid">
+  <div class="card">
+    <h2>🌡 服务器压力<span class="tag" id="pressureTag">-</span></h2>
+    <div class="pressure-num" id="pressureNum">-</div>
+    <div class="pressure-bar"><i id="pressureBar" style="width:0%"></i></div>
+    <div class="pressure-sub" id="pressureSub">加载中…</div>
+  </div>
+  <div class="card">
+    <h2>🗺 地图说明<span class="tag">空房首人定图</span></h2>
+    <div class="pressure-sub" style="font-size:14px">工业仓储 / 港口码头 / 山地哨所三张地图。房间为空时由首个加入的玩家选图，房间有人时新玩家跟随房间现有地图（各房间卡片显示当前地图）。进服免密码，需通过滑块验证码；压力评分达到 85 或人数达上限时新玩家会被提示稍后再试。</div>
+  </div>
+</div>
+
 <div class="grid" id="rooms"></div>
 
 <div class="grid">
@@ -1774,11 +2510,22 @@ footer{color:var(--muted);text-align:center;font-size:13px;margin-top:20px}
   <div class="card" id="loginCard">
     <h2>🔐 管理员登录</h2>
     <div class="login">
-      <input type="password" id="pwd" placeholder="输入进服密码查看玩家与事件详情" autocomplete="current-password">
+      <input type="password" id="pwd" placeholder="输入管理员密码" autocomplete="current-password">
+      <div class="captcha">
+        <div class="captcha-stage" id="capStage">
+          <img class="bg" id="capBg" alt="验证码背景">
+          <img class="piece" id="capPiece" alt="拼图块">
+        </div>
+        <div class="captcha-row">
+          <input type="range" id="capSlider" min="0" max="1000" value="0">
+          <button type="button" id="capRefresh">换一张</button>
+        </div>
+        <div class="note">拖动滑杆，把拼图块对准背景图中的缺口后点登录。</div>
+      </div>
       <button id="loginBtn">登录</button>
       <div class="err" id="loginErr"></div>
     </div>
-    <div class="note">未登录时只显示公开概览（房间人数与状态）。登录后可看玩家列表与最近事件，凭证 2 小时有效。</div>
+    <div class="note">未登录时只显示公开概览（房间人数、地图与压力评分）。管理员密码 + 滑块验证码登录后可看玩家列表与最近事件，凭证 2 小时有效。</div>
   </div>
 </div>
 
@@ -1811,12 +2558,28 @@ function roomCard(r){
     extra='<div class="stat"><div class="k">当前波次</div><div class="v">第 '+r.wave+' 波</div></div>'
       +'<div class="stat"><div class="k">本波敌人</div><div class="v">'+r.enemies_alive+' 存活</div></div>';
   }
-  return '<div class="card"><h2>'+esc(r.name)+'<span class="tag">tick '+r.tick+'</span></h2>'
+  return '<div class="card"><h2>'+esc(r.name)+'<span class="tag">🗺 '+esc(r.map_name||r.map||'-')+'</span></h2>'
     +'<div class="big">'+r.players+' <small>名玩家在线</small></div>'
     +'<div class="stats">'
     +'<div class="stat"><div class="k">敌人存活</div><div class="v">'+r.enemies_alive+' / '+r.enemies_total+'</div></div>'
     +'<div class="stat"><div class="k">房间心跳</div><div class="v">'+(r.last_tick_ms_ago<1000?'正常':(r.last_tick_ms_ago/1000).toFixed(1)+' 秒前')+'</div></div>'
     +extra+'</div></div>';
+}
+function renderPressure(d){
+  var pr=d.pressure||{score:0,level:'low',players:0,tick_ms:0,goroutines:0,mem_mb:0,busy:false};
+  var score=Math.max(0,Math.min(100,pr.score||0));
+  var hue=Math.round(120-score*1.2); // 绿(120) -> 黄 -> 橙 -> 红(0)
+  var color='hsl('+hue+',85%,55%)';
+  var num=document.getElementById('pressureNum');
+  num.textContent=score.toFixed(1);num.style.color=color;
+  var bar=document.getElementById('pressureBar');
+  bar.style.width=score+'%';bar.style.background=color;
+  var lv={low:'流畅',medium:'中等',high:'较高',critical:'繁忙'}[pr.level]||pr.level;
+  document.getElementById('pressureTag').textContent=pr.busy?'繁忙 · 拒绝新玩家':lv;
+  document.getElementById('pressureSub').textContent=
+    '等级 '+lv+' · 在线玩家 '+pr.players+' 人 · tick 平均 '+(pr.tick_ms||0).toFixed(2)+' ms'
+    +' · goroutine '+pr.goroutines+' · 内存 '+(pr.mem_mb||0).toFixed(1)+' MB'
+    +(pr.busy?' · 已达繁忙阈值，新玩家将被提示稍后再试':'');
 }
 function renderWatchdog(d){
   var wd=d.watchdog||{},rooms=d.rooms||[];
@@ -1866,7 +2629,7 @@ function refresh(){
     document.getElementById('uptime').textContent=fmtUptime(d.uptime_sec);
     document.getElementById('total').textContent=d.total_players;
     document.getElementById('rooms').innerHTML=(d.rooms||[]).map(roomCard).join('');
-    renderWatchdog(d);renderPlayers(d);renderEvents(d);
+    renderPressure(d);renderWatchdog(d);renderPlayers(d);renderEvents(d);
     if(d.authenticated){document.getElementById('loginCard').style.display='none'}
     else if(token){token='';sessionStorage.removeItem('adminToken');document.getElementById('loginCard').style.display=''}
   }).catch(function(){
@@ -1874,16 +2637,51 @@ function refresh(){
     document.getElementById('onlineText').textContent='连接失败';
   });
 }
+var cap={id:'',pieceY:0,pieceW:48,width:320};
+function capX(){ // 拼图块左边缘 / 背景宽(0..1),与服务端校验口径一致
+  var v=document.getElementById('capSlider').value/1000;
+  return v*(1-cap.pieceW/cap.width);
+}
+function capLayout(){
+  var stage=document.getElementById('capStage');
+  var piece=document.getElementById('capPiece');
+  var w=stage.clientWidth||320;
+  piece.style.width=(cap.pieceW/cap.width*100)+'%';
+  piece.style.top=(cap.pieceY*w*0.5)+'px'; // 背景高宽比 160/320
+  piece.style.left=(capX()*100)+'%';
+}
+function loadCaptcha(){
+  fetch('/api/captcha?purpose=admin').then(function(r){return r.json()}).then(function(d){
+    cap.id=d.id;cap.pieceY=d.piece_y;cap.pieceW=d.piece_width||48;cap.width=d.width||320;
+    document.getElementById('capBg').src='data:image/png;base64,'+d.bg_png_b64;
+    document.getElementById('capPiece').src='data:image/png;base64,'+d.piece_png_b64;
+    document.getElementById('capSlider').value=0;
+    capLayout();
+  }).catch(function(){document.getElementById('loginErr').textContent='验证码加载失败，请刷新页面'});
+}
 function login(){
   var pwd=document.getElementById('pwd').value;
   var err=document.getElementById('loginErr');err.textContent='';
-  fetch('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pwd})})
-  .then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d}})})
+  if(!cap.id){err.textContent='验证码未加载，请点换一张';return}
+  fetch('/api/captcha/verify',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({id:cap.id,x:capX()})})
+  .then(function(r){return r.json()})
+  .then(function(v){
+    if(!v.ok||!v.token){err.textContent='滑块位置不对，请重试';loadCaptcha();return null}
+    return fetch('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({password:pwd,captcha_token:v.token})})
+      .then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d}})});
+  })
   .then(function(x){
+    if(!x)return;
     if(x.ok&&x.d.token){token=x.d.token;sessionStorage.setItem('adminToken',token);document.getElementById('pwd').value='';refresh()}
-    else{err.textContent='密码错误，请重试'}
-  }).catch(function(){err.textContent='网络错误，请重试'});
+    else{err.textContent=(x.d&&x.d.error)||'密码错误，请重试';loadCaptcha()}
+  }).catch(function(){err.textContent='网络错误，请重试';loadCaptcha()});
 }
+document.getElementById('capSlider').addEventListener('input',capLayout);
+document.getElementById('capRefresh').addEventListener('click',loadCaptcha);
+window.addEventListener('resize',capLayout);
+loadCaptcha();
 document.getElementById('loginBtn').addEventListener('click',login);
 document.getElementById('pwd').addEventListener('keydown',function(e){if(e.key==='Enter')login()});
 refresh();setInterval(refresh,2000);
@@ -1976,26 +2774,28 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 // ---------------------------------------------------------------------------
 
 type clientMsg struct {
-	T        string          `json:"t"`
-	Name     string          `json:"name"`
-	Password string          `json:"password"` // join 进服密码(只校验哈希,不落日志)
-	Mode     string          `json:"mode"`     // join 模式:extraction|team5v5|survival
-	Version  int             `json:"version"`  // join 协议版本(v2)
-	X        float64         `json:"x"`
-	Y        float64         `json:"y"`
-	Z        float64         `json:"z"`
-	Yaw      float64         `json:"yaw"`
-	Pitch    float64         `json:"pitch"`
-	HP       int             `json:"hp"` // 忽略,以服务端为准
-	OX       float64         `json:"ox"`
-	OY       float64         `json:"oy"`
-	OZ       float64         `json:"oz"`
-	DX       float64         `json:"dx"`
-	DY       float64         `json:"dy"`
-	DZ       float64         `json:"dz"`
-	Dmg      float64         `json:"dmg"`
-	ID       *int            `json:"id"` // loot 的物资箱 id(指针区分缺省与 0)
-	TS       json.RawMessage `json:"ts"` // ping 时间戳,原样回 pong
+	T            string          `json:"t"`
+	Name         string          `json:"name"`
+	Password     string          `json:"password"`      // v3 起忽略(兼容旧客户端,不校验不落日志)
+	Mode         string          `json:"mode"`          // join 模式:extraction|team5v5|survival
+	Map          string          `json:"map"`           // join 请求地图:warehouse|port|mountain(空=warehouse)
+	CaptchaToken string          `json:"captcha_token"` // join 滑块验证码 token(purpose=join,一次性)
+	Version      int             `json:"version"`       // join 协议版本(v3)
+	X            float64         `json:"x"`
+	Y            float64         `json:"y"`
+	Z            float64         `json:"z"`
+	Yaw          float64         `json:"yaw"`
+	Pitch        float64         `json:"pitch"`
+	HP           int             `json:"hp"` // 忽略,以服务端为准
+	OX           float64         `json:"ox"`
+	OY           float64         `json:"oy"`
+	OZ           float64         `json:"oz"`
+	DX           float64         `json:"dx"`
+	DY           float64         `json:"dy"`
+	DZ           float64         `json:"dz"`
+	Dmg          float64         `json:"dmg"`
+	ID           *int            `json:"id"` // loot 的物资箱 id(指针区分缺省与 0)
+	TS           json.RawMessage `json:"ts"` // ping 时间戳,原样回 pong
 }
 
 type welcomeMsg struct {
@@ -2004,6 +2804,7 @@ type welcomeMsg struct {
 	Name    string     `json:"name"`
 	Spawn   [3]float64 `json:"spawn"`
 	Mode    string     `json:"mode"`
+	Map     string     `json:"map"` // 房间实际地图(有人时可能与请求不同,客户端据此建场景)
 	Tick    int64      `json:"tick"`
 	Players int        `json:"players"` // 当前房间玩家数(含自己)
 	Version int        `json:"version"`
@@ -2056,22 +2857,37 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			if joined {
 				continue
 			}
-			if !checkPassword(msg.Password) {
-				log.Printf("进服密码错误,拒绝加入 (%s)", r.RemoteAddr)
-				sendError("bad_password", "进服密码错误")
-				return
-			}
+			// v3:进服去密码(password 字段忽略);必须带 purpose=join 的
+			// 滑块验证码 token;压力达阈值/人数达上限回 busy。
 			mode, ok := normalizeMode(msg.Mode)
 			if !ok {
 				log.Printf("未知模式 %q,拒绝加入 (%s)", msg.Mode, r.RemoteAddr)
 				sendError("bad_mode", "未知游戏模式")
 				return
 			}
+			reqMap, ok := normalizeMap(msg.Map)
+			if !ok {
+				log.Printf("未知地图 %q,拒绝加入 (%s)", msg.Map, r.RemoteAddr)
+				sendError("bad_map", "未知地图")
+				return
+			}
 			room = s.rooms[mode]
-			p := room.addPlayer(cleanName(msg.Name), c)
-			if p == nil {
+			// 繁忙先判(不消费验证码 token,客户端稍后可重试同一 token…
+			// 但 token 5 分钟过期,重试间隔长时需重新验证)
+			if pressure := s.currentPressure(s.totalPlayers()); pressure.Busy || room.playerCount() >= maxPlayers {
+				log.Printf("服务器繁忙,拒绝加入 (%s, mode=%s, pressure=%.1f)", r.RemoteAddr, mode, pressure.Score)
+				sendError("busy", "服务器繁忙，请稍后再试")
+				return
+			}
+			if !s.consumeCaptchaToken(msg.CaptchaToken, captchaPurposeJoin) {
+				log.Printf("验证码无效,拒绝加入 (%s)", r.RemoteAddr)
+				sendError("bad_captcha", "验证码无效或已过期，请重新验证")
+				return
+			}
+			p := room.addPlayerMap(cleanName(msg.Name), c, reqMap)
+			if p == nil { // 竞态下房间刚满
 				log.Printf("房间满员,拒绝连接 (%s, mode=%s)", r.RemoteAddr, mode)
-				sendError("room_full", "房间已满")
+				sendError("busy", "服务器繁忙，请稍后再试")
 				return
 			}
 			joined = true
@@ -2080,6 +2896,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				T: "welcome", ID: p.ID, Name: p.Name,
 				Spawn:   [3]float64{round2(p.X), eyeHeight, round2(p.Z)},
 				Mode:    mode,
+				Map:     room.mapID,
 				Tick:    room.tick,
 				Players: len(room.players),
 				Version: protocolVersion,
@@ -2391,8 +3208,8 @@ func main() {
 		Handler:           srv.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	log.Printf("《真实火线》服务端 v2.0.0 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,进服密码校验已启用)", port, protocolVersion)
-	log.Printf("房间:%s(敌人 %d、物资箱 %d、撤离点 (%.0f,%.0f)) / %s(5v5 先到 %d 分) / %s(波次进攻),snapshot 10Hz;web/ 存在时托管网页版",
-		modeExtraction, len(enemySpawns), len(cratePositions), extractX, extractZ, modeTeam5v5, targetScore, modeSurvival)
+	log.Printf("《真实火线》服务端 v3.0.0 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,进服免密码+滑块验证码,繁忙阈值 %.0f)", port, protocolVersion, srv.busyThreshold)
+	log.Printf("房间:%s / %s(5v5 先到 %d 分) / %s(波次进攻);地图 warehouse/port/mountain 空房首人定图,snapshot 10Hz;web/ 存在时托管网页版",
+		modeExtraction, modeTeam5v5, targetScore, modeSurvival)
 	log.Fatal(httpServer.ListenAndServe())
 }

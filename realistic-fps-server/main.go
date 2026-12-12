@@ -1,4 +1,4 @@
-// 《真实火线》联机服务端 v3.1.0:单文件、只用 Go 标准库。
+// 《真实火线》联机服务端 v3.2.0:单文件、只用 Go 标准库。
 //
 // 部署目标:Altare(Go 1.25,go run 启动),监听 0.0.0.0:$PORT(缺省 26100)。
 // 协议 v3:WebSocket(RFC 6455 手写实现,见文件后半部分)+ JSON 文本帧。
@@ -315,6 +315,7 @@ type Player struct {
 	ID        int
 	Name      string
 	Team      string // team5v5 时为 "blue",其余模式为空
+	Party     string // 组队开局时的队伍码,快速匹配为空
 	X, Y, Z   float64
 	Yaw       float64
 	Pitch     float64
@@ -785,6 +786,12 @@ func (g *Game) addPlayer(name string, c *Conn) *Player {
 // 并按该图重置世界;房间有人时忽略请求、用房间现有地图(调用方从
 // welcome.map 告知客户端)。满员返回 nil。welcome 由调用方入队后置 ready。
 func (g *Game) addPlayerMap(name string, c *Conn, reqMap string) *Player {
+	return g.addPlayerParty(name, c, reqMap, "")
+}
+
+// addPlayerParty 同 addPlayerMap,另带组队队伍码:同队成员出生点相邻
+// (搜打撤/生存靠首名队友落点,5V5 同为蓝队相邻槽位),快照带 party 标识。
+func (g *Game) addPlayerParty(name string, c *Conn, reqMap, party string) *Player {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if len(g.players) >= maxPlayers {
@@ -808,9 +815,23 @@ func (g *Game) addPlayerMap(name string, c *Conn, reqMap string) *Player {
 		team = "blue"
 		x, z = teamSpawn("blue", len(g.players))
 		x, z = resolveCircle(g.def, x, z, playerRadius)
+	} else if party != "" {
+		// 组队同出生点组:靠已入场的首名队友落点横向排开
+		slot := 0
+		for _, other := range g.players {
+			if other.Party == party {
+				if slot == 0 {
+					x, z = other.X, other.Z
+				}
+				slot++
+			}
+		}
+		if slot > 0 {
+			x, z = resolveCircle(g.def, x+float64(slot)*1.6, z, playerRadius)
+		}
 	}
 	p := &Player{
-		ID: g.nextID, Name: name, Team: team,
+		ID: g.nextID, Name: name, Team: team, Party: party,
 		X: x, Y: eyeHeight, Z: z,
 		HP: playerMaxHP, Alive: true,
 		conn: c,
@@ -1342,6 +1363,7 @@ type snapshotPlayer struct {
 	ID        int     `json:"id"`
 	Name      string  `json:"name"`
 	Team      string  `json:"team,omitempty"` // team5v5: "blue"
+	Party     string  `json:"party,omitempty"` // 组队队伍码,同队标识
 	X         float64 `json:"x"`
 	Y         float64 `json:"y"`
 	Z         float64 `json:"z"`
@@ -1420,7 +1442,7 @@ func (g *Game) snapshotLocked() snapshotMsg {
 	for _, id := range ids {
 		p := g.players[id]
 		msg.Players = append(msg.Players, snapshotPlayer{
-			ID: p.ID, Name: p.Name, Team: p.Team,
+			ID: p.ID, Name: p.Name, Team: p.Team, Party: p.Party,
 			X: round2(p.X), Y: round2(p.Y), Z: round2(p.Z),
 			Yaw: round2(p.Yaw), Pitch: round2(p.Pitch),
 			HP: p.HP, Alive: p.Alive, Extracted: p.Extracted,
@@ -1497,6 +1519,11 @@ type Server struct {
 	connTotal  int
 	loginFails map[string]*loginFailState
 
+	// 联机大厅组队:队伍码 -> 队伍(开局后解散,关系写入 Player.Party)
+	partyMu       sync.Mutex
+	parties       map[string]*party
+	nextMemberID  int
+
 	// 内层看门狗:tick 停滞检测 + panic 恢复计数
 	wdMu          sync.Mutex
 	wdChecks      int64
@@ -1531,6 +1558,8 @@ func newServer() *Server {
 		buckets:       make(map[string]*tokenBucket),
 		connByIP:      make(map[string]int),
 		loginFails:    make(map[string]*loginFailState),
+		parties:       make(map[string]*party),
+		nextMemberID:  1,
 	}
 	if v := strings.TrimSpace(os.Getenv("PRESSURE_BUSY_THRESHOLD")); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 100 {
@@ -2445,7 +2474,7 @@ type statusResponse struct {
 
 func (s *Server) buildStatus(full bool) statusResponse {
 	resp := statusResponse{
-		OK: true, Server: "真实火线", Version: "3.1.0",
+		OK: true, Server: "真实火线", Version: "3.2.0",
 		Protocol: protocolVersion, StartedAt: s.startedAt.Unix(),
 		UptimeSec: int64(time.Since(s.startedAt).Seconds()), Authenticated: full,
 	}
@@ -3128,6 +3157,300 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // ---------------------------------------------------------------------------
+// 联机大厅组队(v3.2):创建队伍(6 位队伍码)/凭码加入/准备/队长开局。
+// 流程:客户端先过滑块(purpose=join token 在建/加队时消费一次),之后本连接
+// 处于大厅会话;队长 party_start 时全队一起进同一模式房间(welcome+快照
+// party 标识),队伍随即解散。快速匹配 join 流程不变。
+// ---------------------------------------------------------------------------
+
+const (
+	partyMaxMembers = 4
+	partyIdleTTL    = 30 * time.Minute // 队伍无活动过期清理
+	partyCodeLen    = 6
+	// 队伍码字母表:去掉易混淆的 0/O/1/I/L
+	partyCodeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+)
+
+type partyMember struct {
+	ID    int
+	Name  string
+	Ready bool
+	conn  *Conn
+}
+
+type party struct {
+	Code       string
+	LeaderID   int
+	Members    []*partyMember
+	Mode       string
+	Map        string
+	CreatedAt  time.Time
+	LastActive time.Time
+}
+
+func (pt *party) member(id int) *partyMember {
+	for _, m := range pt.Members {
+		if m.ID == id {
+			return m
+		}
+	}
+	return nil
+}
+
+// stateMsg 队伍状态全量下发(成员列表/队长/准备/模式/地图),you 为接收者成员 id。
+func (pt *party) stateMsg(you int) map[string]any {
+	members := make([]map[string]any, 0, len(pt.Members))
+	for _, m := range pt.Members {
+		members = append(members, map[string]any{
+			"id": m.ID, "name": m.Name, "ready": m.Ready,
+			"leader": m.ID == pt.LeaderID,
+		})
+	}
+	return map[string]any{
+		"t": "party_state", "code": pt.Code, "leader": pt.LeaderID,
+		"you": you, "mode": pt.Mode, "map": pt.Map,
+		"max": partyMaxMembers, "members": members,
+	}
+}
+
+func (pt *party) broadcastState() {
+	for _, m := range pt.Members {
+		if m.conn == nil {
+			continue
+		}
+		data, _ := json.Marshal(pt.stateMsg(m.ID))
+		select {
+		case m.conn.send <- data:
+		case <-m.conn.done:
+		default:
+		}
+	}
+}
+
+func sendPartyError(c *Conn, code, message string) {
+	data, _ := json.Marshal(map[string]any{
+		"t": "party_error", "code": code, "message": message,
+	})
+	select {
+	case c.send <- data:
+	case <-c.done:
+	default:
+	}
+}
+
+// cleanupPartiesLocked 清理过期/空队伍。须持有 partyMu。
+func (s *Server) cleanupPartiesLocked(now time.Time) {
+	for code, pt := range s.parties {
+		if len(pt.Members) == 0 || now.Sub(pt.LastActive) > partyIdleTTL {
+			for _, m := range pt.Members {
+				if m.conn != nil {
+					m.conn.clearPartyRef()
+				}
+			}
+			delete(s.parties, code)
+		}
+	}
+}
+
+func (s *Server) newPartyCodeLocked() string {
+	for {
+		b := make([]byte, partyCodeLen)
+		for i := range b {
+			b[i] = partyCodeAlphabet[rand.Intn(len(partyCodeAlphabet))]
+		}
+		code := string(b)
+		if _, exists := s.parties[code]; !exists {
+			return code
+		}
+	}
+}
+
+// partyCreate 建队:调用方已完成滑块校验。返回队伍与成员。
+func (s *Server) partyCreate(c *Conn, name, mode, mapID string) (*party, *partyMember) {
+	s.partyMu.Lock()
+	defer s.partyMu.Unlock()
+	now := time.Now()
+	s.cleanupPartiesLocked(now)
+	pt := &party{
+		Code: s.newPartyCodeLocked(), Mode: mode, Map: mapID,
+		CreatedAt: now, LastActive: now,
+	}
+	m := &partyMember{ID: s.nextMemberID, Name: name, Ready: true, conn: c}
+	s.nextMemberID++
+	pt.LeaderID = m.ID
+	pt.Members = append(pt.Members, m)
+	s.parties[pt.Code] = pt
+	c.setPartyRef(pt.Code, m.ID, name)
+	s.recordEvent("", "party", name+" 创建了队伍 "+pt.Code)
+	return pt, m
+}
+
+// partyJoin 凭码加入。失败返回 (nil,nil,错误码,提示)。
+func (s *Server) partyJoin(c *Conn, code, name string) (*party, *partyMember, string, string) {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	s.partyMu.Lock()
+	defer s.partyMu.Unlock()
+	now := time.Now()
+	s.cleanupPartiesLocked(now)
+	pt, ok := s.parties[code]
+	if !ok {
+		return nil, nil, "party_not_found", "队伍不存在或已过期，请核对队伍码"
+	}
+	if len(pt.Members) >= partyMaxMembers {
+		return nil, nil, "party_full", "队伍已满员"
+	}
+	m := &partyMember{ID: s.nextMemberID, Name: name, Ready: false, conn: c}
+	s.nextMemberID++
+	pt.Members = append(pt.Members, m)
+	pt.LastActive = now
+	c.setPartyRef(pt.Code, m.ID, name)
+	s.recordEvent("", "party", name+" 加入了队伍 "+pt.Code)
+	return pt, m, "", ""
+}
+
+// partyRemoveMember 把成员移出队伍(离开/被踢/断线共用):队长离开自动转让
+// 给最早加入的成员;队伍空了删除。返回剩余队伍(已解散为 nil)。
+func (s *Server) partyRemoveMember(c *Conn) *party {
+	code, memberID := c.partyRef()
+	if code == "" {
+		return nil
+	}
+	s.partyMu.Lock()
+	defer s.partyMu.Unlock()
+	c.clearPartyRef()
+	pt, ok := s.parties[code]
+	if !ok {
+		return nil
+	}
+	kept := pt.Members[:0]
+	for _, m := range pt.Members {
+		if m.ID != memberID {
+			kept = append(kept, m)
+		}
+	}
+	pt.Members = kept
+	if len(pt.Members) == 0 {
+		delete(s.parties, code)
+		return nil
+	}
+	if pt.LeaderID == memberID {
+		pt.LeaderID = pt.Members[0].ID
+		pt.Members[0].Ready = true
+	}
+	pt.LastActive = time.Now()
+	return pt
+}
+
+// partyOf 取连接当前队伍与成员(校验归属),不在队返回 nil。
+func (s *Server) partyOf(c *Conn) (*party, *partyMember) {
+	code, memberID := c.partyRef()
+	if code == "" {
+		return nil, nil
+	}
+	s.partyMu.Lock()
+	defer s.partyMu.Unlock()
+	s.cleanupPartiesLocked(time.Now())
+	pt, ok := s.parties[code]
+	if !ok {
+		return nil, nil
+	}
+	m := pt.member(memberID)
+	if m == nil || m.conn != c {
+		return nil, nil
+	}
+	return pt, m
+}
+
+// partyStart 队长开局:全队一起进同一模式房间。失败返回错误码/提示,
+// 队伍保留可重试;成功队伍解散,成员收到 party_started + welcome。
+func (s *Server) partyStart(c *Conn, mode, mapID string) (string, string) {
+	s.partyMu.Lock()
+	pt, me := func() (*party, *partyMember) {
+		code, memberID := c.partyRef()
+		if code == "" {
+			return nil, nil
+		}
+		p, ok := s.parties[code]
+		if !ok {
+			return nil, nil
+		}
+		return p, p.member(memberID)
+	}()
+	if pt == nil || me == nil {
+		s.partyMu.Unlock()
+		return "party_not_found", "队伍不存在或已过期"
+	}
+	if pt.LeaderID != me.ID {
+		s.partyMu.Unlock()
+		return "party_not_leader", "只有队长可以开始对局"
+	}
+	for _, m := range pt.Members {
+		if m.ID != pt.LeaderID && !m.Ready {
+			s.partyMu.Unlock()
+			return "party_not_ready", "还有队员未准备"
+		}
+	}
+	if mode != "" {
+		pt.Mode = mode
+	}
+	if mapID != "" {
+		pt.Map = mapID
+	}
+	room := s.rooms[pt.Mode]
+	if pressure := s.currentPressure(s.totalPlayers()); pressure.Busy ||
+		room.playerCount()+len(pt.Members) > maxPlayers {
+		s.partyMu.Unlock()
+		return "busy", "服务器繁忙，请稍后再试"
+	}
+	// 先解散队伍再入场,避免开局途中重复操作
+	members := append([]*partyMember(nil), pt.Members...)
+	code, reqMap := pt.Code, pt.Map
+	delete(s.parties, code)
+	s.partyMu.Unlock()
+
+	for _, m := range members {
+		p := room.addPlayerParty(m.Name, m.conn, reqMap, code)
+		if p == nil {
+			sendPartyError(m.conn, "busy", "服务器繁忙，请稍后再试")
+			continue
+		}
+		m.conn.setInGame(room)
+		room.mu.Lock()
+		actualMap := room.mapID
+		welcome, _ := json.Marshal(welcomeMsg{
+			T: "welcome", ID: p.ID, Name: p.Name,
+			Spawn:   [3]float64{round2(p.X), eyeHeight, round2(p.Z)},
+			Mode:    pt.Mode,
+			Map:     actualMap,
+			Tick:    room.tick,
+			Players: len(room.players),
+			Version: protocolVersion,
+			Team:    p.Team,
+			Party:   code,
+		})
+		room.mu.Unlock()
+		started, _ := json.Marshal(map[string]any{
+			"t": "party_started", "code": code,
+			"mode": pt.Mode, "map": actualMap,
+		})
+		// party_started 先于 welcome:客户端据此切对局场景,welcome 随后定出生点
+		for _, data := range [][]byte{started, welcome} {
+			select {
+			case m.conn.send <- data:
+			case <-m.conn.done:
+			default:
+			}
+		}
+		room.markReady(p.ID)
+		room.broadcastEvent(event("join", map[string]any{
+			"player": p.ID, "name": p.Name,
+		}), p.ID)
+	}
+	s.recordEvent(pt.Mode, "party", "队伍 "+code+" 开局("+pt.Mode+")")
+	return "", ""
+}
+
+// ---------------------------------------------------------------------------
 // 客户端会话:join/state/shoot/loot/extract/ping
 // ---------------------------------------------------------------------------
 
@@ -3138,6 +3461,9 @@ type clientMsg struct {
 	Map          string          `json:"map"`           // join 请求地图:warehouse|port|mountain(空=warehouse)
 	CaptchaToken string          `json:"captcha_token"` // join 滑块验证码 token(purpose=join,一次性)
 	Version      int             `json:"version"`       // join 协议版本(v3)
+	Code         string          `json:"code"`          // party_join 队伍码
+	Ready        *bool           `json:"ready"`         // party_ready 准备状态
+	Target       int             `json:"target"`        // party_kick 目标成员 id
 	X            float64         `json:"x"`
 	Y            float64         `json:"y"`
 	Z            float64         `json:"z"`
@@ -3166,6 +3492,7 @@ type welcomeMsg struct {
 	Players int        `json:"players"` // 当前房间玩家数(含自己)
 	Version int        `json:"version"`
 	Team    string     `json:"team,omitempty"` // team5v5: "blue"
+	Party   string     `json:"party,omitempty"` // 组队开局的队伍码
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -3182,14 +3509,16 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer c.shutdown()
 	go c.writePump()
 
-	joined := false
 	joinDeadline := time.Now().Add(wsJoinTimeout)
 	msgTokens := wsMsgBurst
 	lastMsgAt := time.Now()
 	rateViolations, invalidMsgs := 0, 0
-	var room *Game // join 成功后所在的模式房间
 	defer func() {
-		if joined && room != nil {
+		// 断线清理:大厅队伍移除成员(队长转让/空队解散并广播),对局移除玩家
+		if pt := s.partyRemoveMember(c); pt != nil {
+			pt.broadcastState()
+		}
+		if room, joined, _ := c.session(); joined && room != nil {
 			room.removePlayer(c.playerID)
 		}
 	}()
@@ -3219,8 +3548,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		msgTokens--
-		if !joined && now.After(joinDeadline) {
-			return // 未 join 超时踢掉
+		// 组队开局由队长连接跨连接写入会话,每轮刷新本地视图
+		room, joined, captchaOK := c.session()
+		if !joined && !captchaOK && now.After(joinDeadline) {
+			return // 未 join/未组队超时踢掉(已过大厅滑块的组队会话不受此限)
 		}
 		if opcode != opText {
 			invalidMsgs++
@@ -3263,18 +3594,19 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				sendError("busy", "服务器繁忙，请稍后再试")
 				return
 			}
-			if !s.consumeCaptchaToken(msg.CaptchaToken, captchaPurposeJoin) {
+			if !captchaOK && !s.consumeCaptchaToken(msg.CaptchaToken, captchaPurposeJoin) {
 				log.Printf("验证码无效,拒绝加入 (%s)", r.RemoteAddr)
 				sendError("bad_captcha", "滑块验证无效或已过期，请重新验证")
 				return
 			}
+			c.setCaptchaOK()
 			p := room.addPlayerMap(cleanName(msg.Name), c, reqMap)
 			if p == nil { // 竞态下房间刚满
 				log.Printf("房间满员,拒绝连接 (%s, mode=%s)", r.RemoteAddr, mode)
 				sendError("busy", "服务器繁忙，请稍后再试")
 				return
 			}
-			joined = true
+			c.setInGame(room)
 			room.mu.Lock()
 			welcome, _ := json.Marshal(welcomeMsg{
 				T: "welcome", ID: p.ID, Name: p.Name,
@@ -3296,6 +3628,120 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			room.broadcastEvent(event("join", map[string]any{
 				"player": p.ID, "name": p.Name,
 			}), p.ID)
+		case "party_create", "party_join":
+			if joined {
+				continue
+			}
+			if code, _ := c.partyRef(); code != "" {
+				sendPartyError(c, "party_already", "已在队伍中，请先退出当前队伍")
+				continue
+			}
+			mode, ok := normalizeMode(msg.Mode)
+			if !ok {
+				sendPartyError(c, "bad_mode", "未知游戏模式")
+				continue
+			}
+			reqMap, ok := normalizeMap(msg.Map)
+			if !ok {
+				sendPartyError(c, "bad_map", "未知地图")
+				continue
+			}
+			// 滑块只验一次:建/加队时消费 token,开局不再重复滑
+			if !captchaOK {
+				if msg.T == "party_join" &&
+					!s.allowRate("party_join", clientIP(r), 8, 0.2) {
+					// 队伍码防爆破:同 IP 尝试限频
+					sendPartyError(c, "party_rate", "尝试过于频繁，请稍后再试")
+					continue
+				}
+				if !s.consumeCaptchaToken(msg.CaptchaToken, captchaPurposeJoin) {
+					sendPartyError(c, "bad_captcha", "滑块验证无效或已过期，请重新验证")
+					continue
+				}
+				c.setCaptchaOK()
+			} else if msg.T == "party_join" &&
+				!s.allowRate("party_join", clientIP(r), 8, 0.2) {
+				sendPartyError(c, "party_rate", "尝试过于频繁，请稍后再试")
+				continue
+			}
+			name := cleanName(msg.Name)
+			if msg.T == "party_create" {
+				pt, _ := s.partyCreate(c, name, mode, reqMap)
+				pt.broadcastState()
+			} else {
+				pt, _, ecode, emsg := s.partyJoin(c, msg.Code, name)
+				if pt == nil {
+					sendPartyError(c, ecode, emsg)
+					continue
+				}
+				pt.broadcastState()
+			}
+		case "party_ready":
+			if pt, me := s.partyOf(c); pt != nil && msg.Ready != nil {
+				s.partyMu.Lock()
+				me.Ready = *msg.Ready || pt.LeaderID == me.ID
+				pt.LastActive = time.Now()
+				s.partyMu.Unlock()
+				pt.broadcastState()
+			}
+		case "party_settings":
+			// 队长在大厅改模式/地图,全队同步
+			if pt, me := s.partyOf(c); pt != nil && pt.LeaderID == me.ID {
+				if mode, ok := normalizeMode(msg.Mode); ok {
+					if reqMap, ok2 := normalizeMap(msg.Map); ok2 {
+						s.partyMu.Lock()
+						pt.Mode, pt.Map = mode, reqMap
+						pt.LastActive = time.Now()
+						s.partyMu.Unlock()
+						pt.broadcastState()
+					}
+				}
+			}
+		case "party_leave":
+			if pt := s.partyRemoveMember(c); pt != nil {
+				pt.broadcastState()
+			}
+			data, _ := json.Marshal(map[string]any{"t": "party_left"})
+			select {
+			case c.send <- data:
+			case <-c.done:
+				return
+			default:
+			}
+		case "party_kick":
+			if pt, me := s.partyOf(c); pt != nil && pt.LeaderID == me.ID {
+				if target := pt.member(msg.Target); target != nil && target.ID != me.ID {
+					kicked := target.conn
+					if rest := s.partyRemoveMember(kicked); rest != nil {
+						rest.broadcastState()
+					}
+					data, _ := json.Marshal(map[string]any{
+						"t": "party_kicked", "message": "你已被队长移出队伍",
+					})
+					select {
+					case kicked.send <- data:
+					case <-kicked.done:
+					default:
+					}
+				}
+			}
+		case "party_start":
+			if joined {
+				continue
+			}
+			mode, ok := normalizeMode(msg.Mode)
+			if !ok {
+				sendPartyError(c, "bad_mode", "未知游戏模式")
+				continue
+			}
+			reqMap, ok := normalizeMap(msg.Map)
+			if !ok {
+				sendPartyError(c, "bad_map", "未知地图")
+				continue
+			}
+			if ecode, emsg := s.partyStart(c, mode, reqMap); ecode != "" {
+				sendPartyError(c, ecode, emsg)
+			}
 		case "ping":
 			ts := msg.TS
 			if len(ts) == 0 {
@@ -3368,6 +3814,60 @@ type Conn struct {
 	once     sync.Once
 	wmu      sync.Mutex // 串行化帧写入(writePump 与 pong/close 回复)
 	playerID int
+
+	// 会话状态(组队开局由队长 goroutine 跨连接写入,故加锁):
+	// room/joined 为已进入的对局房间;captchaOK 表示本连接已过滑块
+	// (组队建/加队时消费一次 token,开局不再重复滑);partyCode/memberID
+	// 为大厅队伍归属。
+	smu       sync.Mutex
+	room      *Game
+	joined    bool
+	captchaOK bool
+	partyCode string
+	memberID  int
+	sessName  string
+}
+
+func (c *Conn) session() (room *Game, joined, captchaOK bool) {
+	c.smu.Lock()
+	defer c.smu.Unlock()
+	return c.room, c.joined, c.captchaOK
+}
+
+func (c *Conn) setCaptchaOK() {
+	c.smu.Lock()
+	c.captchaOK = true
+	c.smu.Unlock()
+}
+
+func (c *Conn) setInGame(room *Game) {
+	c.smu.Lock()
+	c.room = room
+	c.joined = true
+	c.partyCode = ""
+	c.memberID = 0
+	c.smu.Unlock()
+}
+
+func (c *Conn) partyRef() (string, int) {
+	c.smu.Lock()
+	defer c.smu.Unlock()
+	return c.partyCode, c.memberID
+}
+
+func (c *Conn) setPartyRef(code string, memberID int, name string) {
+	c.smu.Lock()
+	c.partyCode = code
+	c.memberID = memberID
+	c.sessName = name
+	c.smu.Unlock()
+}
+
+func (c *Conn) clearPartyRef() {
+	c.smu.Lock()
+	c.partyCode = ""
+	c.memberID = 0
+	c.smu.Unlock()
 }
 
 func newConn(nc net.Conn, br *bufio.Reader) *Conn {
@@ -3601,7 +4101,7 @@ func main() {
 		MaxHeaderBytes:    16 << 10,
 		// 不设 WriteTimeout:35MB wasm 慢网下载不能被掐断;慢连接由并发上限兜底
 	}
-	log.Printf("《真实火线》服务端 v3.1.0 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,联机无密码+滑块验证,繁忙阈值 %.0f)", port, protocolVersion, srv.busyThreshold)
+	log.Printf("《真实火线》服务端 v3.2.0 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,联机无密码+滑块验证,繁忙阈值 %.0f)", port, protocolVersion, srv.busyThreshold)
 	log.Printf("房间:%s / %s(5v5 先到 %d 分) / %s(波次进攻);地图 warehouse/port/mountain 空房首人定图,snapshot 10Hz;web/ 存在时托管网页版",
 		modeExtraction, modeTeam5v5, targetScore, modeSurvival)
 	log.Fatal(httpServer.ListenAndServe())

@@ -1,12 +1,20 @@
-// 《真实火线》联机服务端 v3.2.0:单文件、只用 Go 标准库。
+// STEEL FRONTLINE(钢铁前线)联机服务端 v3.3.0:单文件、只用 Go 标准库。
 //
 // 部署目标:Altare(Go 1.25,go run 启动),监听 0.0.0.0:$PORT(缺省 26100)。
 // 协议 v3:WebSocket(RFC 6455 手写实现,见文件后半部分)+ JSON 文本帧。
 // 联机无密码(join 消息不含 password 字段),但必须带滑块验证
-// token(captcha_token,purpose=join,见 /api/captcha);可带 map
-// 选图(warehouse/port/mountain):空房间由首个加入者定图,有人时跟随房间
-// 现有地图,welcome 回包带实际 map。三个模式(extraction 搜打撤 /
-// team5v5 团队竞技 / survival 生存波次)各是一个独立房间/世界,互不干扰。
+// token(captcha_token,purpose=join,见 /api/captcha);可带 map 选图
+// (warehouse/port/mountain/city/desert/snow/jungle 共 7 图):空房间由
+// 首个加入者定图,有人时跟随房间现有地图,welcome 回包带实际 map。
+// 四个模式(extraction 搜打撤 / team5v5 团队竞技 / survival 生存波次 /
+// battleroyale 大逃杀)各是一个独立房间/世界,互不干扰。
+// 沙盒池:单进程内多沙盒(每沙盒独立一组 4 模式房间),初始 2 个、
+// 上限 8 个、单沙盒容量 32 人;join/party_start 按负载分配(同模式
+// 已有人的沙盒优先,避免拆散同一局;其余取人数+压力最闲者),全满
+// 自动扩新沙盒,空的非初始沙盒回收。注意这是单进程多沙盒,不是
+// 多台物理机;区域字段 region 固定为部署区"新加坡"。
+// 体力/饱食服务端权威(冲刺/跳跃耗体力、饱食随时间下降、食物拾取
+// 补充),大逃杀含毒圈收缩、AI 填充至 12 参战者、真人互射与结算。
 // 管理员登录用独立管理员密码(只存 SHA-256 哈希)+ purpose=admin 验证码。
 // 服务器压力评分 >= 阈值(缺省 85)或人数达上限时 join 回 busy 拒绝。
 // 同目录有 web/index.html 时静态托管网页版。
@@ -60,37 +68,70 @@ const (
 	mapMinX, mapMaxX = -60.0, 60.0
 	mapMinZ, mapMaxZ = -50.0, 50.0
 
-	eyeHeight       = 1.7
-	playerMaxHP     = 100
-	enemyMaxHP      = 100
-	enemyRadius     = 0.5
-	playerRadius    = 0.4 // 玩家碰撞圆半径(位置校验推挤用)
-	enemyHeight     = 1.8
-	headshotY       = 1.55 // 命中点 y 高于此为爆头,伤害 x2
-	enemyPatrol     = 1.6  // m/s
-	enemyChase      = 3.4  // m/s
-	enemySight      = 35.0 // 发现玩家距离
-	enemyShootRng   = 22.0 // 停下射击距离
-	enemyRespawn    = 20 * time.Second
-	playerRespawn   = 5 * time.Second
-	crateReset      = 60 * time.Second
-	extractRadius   = 4.0
-	lootRadius      = 4.0
-	maxPlayers      = 32                     // 单房间人数上限
-	maxTotalPlayers = 64                     // 全服总人数上限(达上限 join 回 busy)
-	tickInterval    = 100 * time.Millisecond // 10Hz 模拟 + snapshot 广播
+	eyeHeight        = 1.7
+	playerMaxHP      = 100
+	enemyMaxHP       = 100
+	enemyRadius      = 0.5
+	playerRadius     = 0.4 // 玩家碰撞圆半径(位置校验推挤用)
+	enemyHeight      = 1.8
+	headshotY        = 1.55 // 命中点 y 高于此为爆头,伤害 x2
+	enemyPatrol      = 1.6  // m/s
+	enemyChase       = 3.4  // m/s
+	enemySight       = 35.0 // 发现玩家距离
+	enemyShootRng    = 22.0 // 停下射击距离
+	enemyRespawn     = 20 * time.Second
+	playerRespawn    = 5 * time.Second
+	crateReset       = 60 * time.Second
+	extractRadius    = 4.0
+	lootRadius       = 4.0
+	maxPlayers       = 32                             // 单房间人数上限
+	initialSandboxes = 2                              // 初始沙盒数(常驻不回收)
+	maxSandboxes     = 8                              // 沙盒上限(内存约束,单进程)
+	sandboxCapacity  = 32                             // 单沙盒总人数上限(4 房间合计)
+	maxTotalPlayers  = maxSandboxes * sandboxCapacity // 全服总人数上限(达上限 join 回 busy)
+	serverRegion     = "新加坡"                          // 部署区域(welcome.region)
+	tickInterval     = 100 * time.Millisecond         // 10Hz 模拟 + snapshot 广播
 
 	// v3 协议与模式
-	protocolVersion = 3
-	modeExtraction  = "extraction"
-	modeTeam5v5     = "team5v5"
-	modeSurvival    = "survival"
+	protocolVersion  = 3
+	modeExtraction   = "extraction"
+	modeTeam5v5      = "team5v5"
+	modeSurvival     = "survival"
+	modeBattleRoyale = "battleroyale"
 
 	teamSize       = 5  // team5v5 每队人数(蓝队玩家不足由 AI 补满)
 	targetScore    = 20 // team5v5 先到此分胜利
 	aiRespawnTeam  = 5 * time.Second
 	survivalBaseHP = 80 // 第 N 波敌人血量 = survivalBaseHP + 20*N
+
+	// 体力/饱食(服务端权威,0-100)
+	staminaMax         = 100.0
+	staminaSprintDrain = 12.0 // 冲刺每秒消耗
+	staminaJumpCost    = 8.0  // 每次跳跃消耗
+	staminaRegen       = 18.0 // 停冲 1 秒后每秒回复
+	staminaRegenDelay  = 1 * time.Second
+	sprintSpeedThresh  = 5.5 // state 速度 > 此值推断冲刺(无 sprint 字段时)
+	exhaustedMaxSpeed  = 5.0 // 体力耗尽位置校验限速 m/s
+	hungerMax          = 100.0
+	hungerDecaySec     = 20.0 // 每 20 秒饱食 -1(冲刺额外同速叠加)
+	hungerSlowBelow    = 20.0 // 饱食低于此值减速(slow 提示字段)
+	hungerSlowMaxSpeed = 4.2  // 饥饿减速位置校验限速 m/s
+	starveDamage       = 2    // 饱食为 0 时每 2 秒扣血
+	starveInterval     = 2.0
+	foodEatRadius      = 3.0 // eat 距离校验 <3m(等于 3 放行)
+	foodRespawn        = 60 * time.Second
+
+	// 大逃杀 battleroyale
+	brTotalPlayers  = 12               // 真人+AI 填充至 12 参战者
+	brInitialRadius = 85.0             // 毒圈初始半径,中心 (0,0)
+	brShrinkEvery   = 45 * time.Second // 每 45 秒收缩一圈
+	brShrinkFactor  = 0.62             // 每圈半径 x0.62
+	brMinRadius     = 6.0              // 毒圈最小半径
+	brResetDelay    = 15 * time.Second // 结算后自动开新局延迟
 )
+
+// allModes 全部模式(每沙盒一组房间)。
+var allModes = []string{modeExtraction, modeTeam5v5, modeSurvival, modeBattleRoyale}
 
 // adminPasswordHash 管理员密码的 SHA-256 哈希(十六进制小写),明文不入代码、
 // 不入日志。环境变量 ADMIN_PASSWORD_HASH 可覆盖(测试注入临时哈希用)。
@@ -117,6 +158,8 @@ func normalizeMode(m string) (string, bool) {
 		return modeTeam5v5, true
 	case modeSurvival:
 		return modeSurvival, true
+	case modeBattleRoyale:
+		return modeBattleRoyale, true
 	}
 	return "", false
 }
@@ -137,6 +180,7 @@ type mapDef struct {
 	buildings      []building
 	enemySpawns    [][2]float64
 	cratePositions [][2]float64
+	foodPositions  [][2]float64 // 食物刷新点(每图 8 个,建筑外)
 	extractX       float64
 	extractZ       float64
 }
@@ -155,10 +199,23 @@ const (
 	mapWarehouse = "warehouse"
 	mapPort      = "port"
 	mapMountain  = "mountain"
+	mapCity      = "city"
+	mapDesert    = "desert"
+	mapSnow      = "snow"
+	mapJungle    = "jungle"
 )
 
-// mapDefs 三张地图。warehouse 为原有工业仓储布局;port/mountain 建筑
-// AABB 按 v3 共享契约,出生点/物资箱均在建筑外(测试逐点校验)。
+// allMaps 全部地图 id(7 图)。
+var allMaps = []string{mapWarehouse, mapPort, mapMountain, mapCity, mapDesert, mapSnow, mapJungle}
+
+// foodKinds 食物种类与补充饱食值:bread 30 / water 20 / can 50。
+var foodKinds = []string{"bread", "water", "can", "bread", "can", "water", "bread", "can"}
+
+var foodValues = map[string]float64{"bread": 30, "water": 20, "can": 50}
+
+// mapDefs 七张地图。warehouse 为原有工业仓储布局;port/mountain 建筑
+// AABB 按 v3 共享契约,city/desert/snow/jungle 按 v3.3 共享契约,
+// 出生点/物资箱/食物点均在建筑外(测试逐点校验),撤离点统一 (0,44)。
 var mapDefs = map[string]*mapDef{
 	mapWarehouse: {
 		id: mapWarehouse, name: "工业仓储",
@@ -186,6 +243,10 @@ var mapDefs = map[string]*mapDef{
 			{38, 29},   // 办公楼南墙外
 			{-31, 19},  // 小屋东墙外
 		},
+		foodPositions: [][2]float64{
+			{-52, -25}, {-8, -42}, {52, -28}, {-24, 2},
+			{22, 2}, {-52, 32}, {2, 20}, {52, 18},
+		},
 		extractX: 0, extractZ: 44,
 	},
 	mapPort: {
@@ -210,6 +271,10 @@ var mapDefs = map[string]*mapDef{
 			{-42, -24}, {-22, -24}, {6, -26}, {36, -23}, {-26, 0},
 			{12, -2}, {20, 3}, {-16, 24}, {16, 22}, {24, 27},
 		},
+		foodPositions: [][2]float64{
+			{-52, -24}, {-4, -42}, {44, -23}, {-20, 0},
+			{16, 0}, {-45, 24}, {5, 36}, {52, 27},
+		},
 		extractX: 0, extractZ: 44,
 	},
 	mapMountain: {
@@ -233,6 +298,121 @@ var mapDefs = map[string]*mapDef{
 			{-40, -21}, {-20, -21}, {-8, -24}, {10, -24}, {22, -19},
 			{40, -19}, {-24, 4}, {14, 0}, {26, 8}, {-12, 26},
 		},
+		foodPositions: [][2]float64{
+			{-52, -21}, {1, -42}, {45, -19}, {-19, 4},
+			{20, 4}, {-45, 26}, {0, 37}, {50, 8},
+		},
+		extractX: 0, extractZ: 44,
+	},
+	mapCity: {
+		id: mapCity, name: "城市街区",
+		buildings: []building{
+			{"写字楼A", -42, -34, -26, -18},
+			{"商场B", -16, -36, 0, -20},
+			{"酒店C", 10, -34, 28, -18},
+			{"公寓D", 36, -32, 50, -16},
+			{"银行E", -44, -8, -28, 6},
+			{"地铁站F", -14, -6, 4, 8},
+			{"医院G", 16, -4, 34, 10},
+			{"学校H", -38, 16, -20, 30},
+			{"市政厅I", -6, 18, 12, 32},
+			{"体育馆J", 24, 18, 44, 32},
+		},
+		enemySpawns: [][2]float64{
+			{-52, -42}, {-21, -42}, {5, -42}, {33, -42},
+			{54, -24}, {-52, -1}, {-21, -13}, {10, -12},
+			{42, 14}, {-52, 22}, {-13, 12}, {18, 38},
+		},
+		cratePositions: [][2]float64{
+			{-45, -26}, {-21, -26}, {-8, -17}, {32, -26}, {-24, 0},
+			{12, 2}, {0, 14}, {-46, 22}, {16, 24}, {48, 24},
+		},
+		foodPositions: [][2]float64{
+			{-52, -26}, {-8, -42}, {54, -6}, {-21, 12},
+			{38, -12}, {-46, 36}, {16, 38}, {54, 24},
+		},
+		extractX: 0, extractZ: 44,
+	},
+	mapDesert: {
+		id: mapDesert, name: "沙漠油田",
+		buildings: []building{
+			{"油罐区A", -40, -30, -22, -16},
+			{"炼油厂B", -8, -34, 10, -20},
+			{"油罐区C", 24, -30, 42, -14},
+			{"泵站D", -46, -4, -30, 8},
+			{"办公营地E", -14, -8, 6, 6},
+			{"仓库F", 20, -2, 40, 12},
+			{"宿舍G", -34, 18, -16, 30},
+			{"维修车间H", 2, 16, 22, 30},
+		},
+		enemySpawns: [][2]float64{
+			{-52, -40}, {-15, -42}, {16, -42}, {48, -38},
+			{-52, -12}, {-21, -12}, {14, -12}, {48, 4},
+			{-52, 20}, {-8, 12}, {28, 38}, {52, 24},
+		},
+		cratePositions: [][2]float64{
+			{-43, -23}, {-19, -23}, {13, -27}, {45, -22}, {-27, 2},
+			{9, 0}, {0, -13}, {-37, 12}, {25, 15}, {-8, 24},
+		},
+		foodPositions: [][2]float64{
+			{-52, -23}, {0, -42}, {52, -22}, {-21, -2},
+			{14, 8}, {-46, 24}, {12, 36}, {46, 18},
+		},
+		extractX: 0, extractZ: 44,
+	},
+	mapSnow: {
+		id: mapSnow, name: "雪原基地",
+		buildings: []building{
+			{"机库A", -38, -32, -20, -18},
+			{"指挥部B", -6, -30, 12, -16},
+			{"油料库C", 26, -34, 44, -20},
+			{"营房D", -44, -6, -26, 6},
+			{"雷达站E", -12, -8, 8, 6},
+			{"车库F", 22, -4, 42, 10},
+			{"宿舍G", -32, 18, -14, 32},
+			{"医疗站H", 4, 16, 24, 30},
+		},
+		enemySpawns: [][2]float64{
+			{-52, -40}, {-13, -42}, {19, -42}, {52, -40},
+			{-52, -14}, {-19, -12}, {15, -11}, {50, 2},
+			{-52, 18}, {-5, 12}, {31, 38}, {52, 20},
+		},
+		cratePositions: [][2]float64{
+			{-41, -25}, {-17, -25}, {15, -23}, {47, -27}, {-23, 0},
+			{11, 0}, {0, -13}, {-35, 12}, {28, 14}, {-7, 24},
+		},
+		foodPositions: [][2]float64{
+			{-52, -25}, {2, -42}, {52, -12}, {-19, 12},
+			{15, 8}, {-39, 24}, {14, 37}, {49, 24},
+		},
+		extractX: 0, extractZ: 44,
+	},
+	mapJungle: {
+		id: mapJungle, name: "丛林村落",
+		buildings: []building{
+			{"村屋A", -40, -28, -24, -14},
+			{"祠堂B", -12, -32, 4, -18},
+			{"仓库C", 18, -28, 36, -12},
+			{"村屋D", -46, -2, -30, 10},
+			{"诊所E", -16, -6, 2, 8},
+			{"学校F", 16, 0, 34, 14},
+			{"村屋G", -36, 20, -18, 34},
+			{"集市H", -2, 18, 16, 32},
+			{"哨塔区I", 28, 22, 46, 36},
+		},
+		enemySpawns: [][2]float64{
+			{-52, -38}, {-18, -42}, {11, -42}, {44, -38},
+			{-52, -12}, {-21, -10}, {9, -10}, {44, 6},
+			{-52, 26}, {-9, 14}, {22, 40}, {52, 28},
+		},
+		cratePositions: [][2]float64{
+			{-43, -21}, {-21, -21}, {7, -25}, {39, -20}, {-27, 4},
+			{9, 4}, {-4, -12}, {-39, 14}, {23, 17}, {-9, 26},
+		},
+		foodPositions: [][2]float64{
+			{-52, -21}, {-4, -42}, {52, -20}, {-23, 4},
+			{9, 11}, {-44, 27}, {21, 27}, {52, 8},
+		},
 		extractX: 0, extractZ: 44,
 	},
 }
@@ -246,6 +426,14 @@ func normalizeMap(m string) (string, bool) {
 		return mapPort, true
 	case mapMountain:
 		return mapMountain, true
+	case mapCity:
+		return mapCity, true
+	case mapDesert:
+		return mapDesert, true
+	case mapSnow:
+		return mapSnow, true
+	case mapJungle:
+		return mapJungle, true
 	}
 	return "", false
 }
@@ -328,6 +516,22 @@ type Player struct {
 	RespawnAt time.Time
 	conn      *Conn
 	ready     bool // welcome 已入队后才接收广播,保证 welcome 是第一条消息
+
+	// 体力/饱食(服务端权威)
+	Stamina      float64
+	Hunger       float64
+	sprinting    bool      // 最近一次 state 判定为冲刺
+	airborne     bool      // 跳跃边沿检测(防空中重复扣体力)
+	regenAt      time.Time // 体力开始回复时刻(停冲+1s)
+	lastStateAt  time.Time
+	prevX, prevZ float64 // 上一 state 位置(速度推断/限速钳制)
+	starveAcc    float64 // 饱食为 0 的扣血计时
+	zoneAcc      float64 // 毒圈扣血计时
+
+	// 大逃杀
+	Armor     int // 护甲(0-50,百分比减伤,物资箱获得)
+	WeaponLv  int // 武器等级(1 起,物资箱升级,伤害加成)
+	Placement int // 淘汰名次(0=未淘汰/未结算)
 }
 
 type Enemy struct {
@@ -349,6 +553,7 @@ type Enemy struct {
 	RespawnAt time.Time
 	AggroID   int // 被打后追击的玩家 id,0=无
 	AggroTill time.Time
+	zoneAcc   float64 // 大逃杀毒圈扣血计时
 }
 
 type Crate struct {
@@ -357,16 +562,45 @@ type Crate struct {
 	Opened bool
 }
 
+// Food 食物刷新点:bread/water/can,拾取补充饱食,60 秒后刷新。
+type Food struct {
+	ID        int
+	X, Z      float64
+	Kind      string
+	Available bool
+	RespawnAt time.Time
+}
+
+// brZone 大逃杀毒圈:当前圈 + 下一圈(提前下发供客户端画圈)。
+type brZone struct {
+	X, Z       float64
+	R          float64
+	NextX      float64
+	NextZ      float64
+	NextR      float64
+	Phase      int // 已收缩次数
+	DPS        float64
+	ShrinkAt   time.Time
+	Ended      bool
+	ResetAt    time.Time
+	Winner     string
+	WinnerTeam string
+}
+
 // Game 一个模式房间的完整世界。三个模式各一个 Game,互不干扰。
 type Game struct {
 	mu           sync.Mutex
 	mode         string
+	sandboxName  string  // 所属沙盒名(如"沙盒-1",snapshot/welcome 下发)
 	mapID        string  // 房间当前地图(空房间由首个加入者定图)
 	def          *mapDef // mapID 对应的静态布局
 	tick         int64
+	tickMs       float64 // 本房间 tick 耗时 EMA(ms,沙盒压力评分用)
 	players      map[int]*Player
 	enemies      []*Enemy
 	crates       []*Crate
+	foods        []*Food
+	zone         *brZone // 大逃杀毒圈(其他模式为 nil)
 	nextID       int
 	nextEnemyID  int
 	startedAt    time.Time
@@ -386,31 +620,59 @@ type Game struct {
 
 func newGame(mode string) *Game {
 	g := &Game{
-		mode:       mode,
-		mapID:      mapWarehouse,
-		def:        mapDefs[mapWarehouse],
-		players:    make(map[int]*Player),
-		nextID:     1,
-		startedAt:  time.Now(),
-		lastTickAt: time.Now(),
+		mode:        mode,
+		sandboxName: "沙盒-1",
+		mapID:       mapWarehouse,
+		def:         mapDefs[mapWarehouse],
+		players:     make(map[int]*Player),
+		nextID:      1,
+		startedAt:   time.Now(),
+		lastTickAt:  time.Now(),
 	}
 	g.rebuildWorldLocked()
 	return g
 }
 
-// rebuildWorldLocked 按当前地图重建世界:敌人/物资箱位置避开该图建筑。
-// team5v5 重建 AI 阵容,survival 回到第 1 波,extraction 12 敌人+10 物资箱。
-// 须持有 g.mu 或初始化期。
+// buildCratesFoodsLocked 按当前地图重建物资箱与食物刷新点。须持有 g.mu 或初始化期。
+func (g *Game) buildCratesFoodsLocked() {
+	g.crates = nil
+	for i, cp := range g.def.cratePositions {
+		g.crates = append(g.crates, &Crate{ID: i, X: cp[0], Z: cp[1]})
+	}
+	g.resetFoodsLocked()
+}
+
+// resetFoodsLocked 按当前地图重建食物刷新点(全部可拾取)。须持有 g.mu 或初始化期。
+func (g *Game) resetFoodsLocked() {
+	g.foods = nil
+	for i, fp := range g.def.foodPositions {
+		kind := foodKinds[i%len(foodKinds)]
+		g.foods = append(g.foods, &Food{
+			ID: i, X: fp[0], Z: fp[1], Kind: kind, Available: true,
+		})
+	}
+}
+
+// rebuildWorldLocked 按当前地图重建世界:敌人/物资箱/食物位置避开该图建筑。
+// team5v5 重建 AI 阵容,survival 回到第 1 波,extraction 12 敌人+10 物资箱,
+// battleroyale 重置毒圈+物资箱+AI 填充至 12 参战者。须持有 g.mu 或初始化期。
 func (g *Game) rebuildWorldLocked() {
 	g.cratesResetA = time.Time{}
 	switch g.mode {
 	case modeTeam5v5:
 		g.enemies = nil
 		g.crates = nil
+		g.resetFoodsLocked()
 		g.ensureTeamAILocked() // 无玩家时蓝红各 5 个 AI 先打着,玩家进来替换蓝队 AI
 	case modeSurvival:
 		g.crates = nil
+		g.resetFoodsLocked()
 		g.spawnWaveLocked(1)
+	case modeBattleRoyale:
+		g.buildCratesFoodsLocked()
+		g.resetZoneLocked(time.Now())
+		g.enemies = nil
+		g.ensureBRLocked()
 	default: // extraction
 		g.enemies = nil
 		for i, sp := range g.def.enemySpawns {
@@ -424,11 +686,174 @@ func (g *Game) rebuildWorldLocked() {
 			g.enemies = append(g.enemies, e)
 		}
 		g.nextEnemyID = len(g.def.enemySpawns)
-		g.crates = nil
-		for i, cp := range g.def.cratePositions {
-			g.crates = append(g.crates, &Crate{ID: i, X: cp[0], Z: cp[1]})
+		g.buildCratesFoodsLocked()
+	}
+}
+
+// resetZoneLocked 大逃杀毒圈回到初始:中心 (0,0) r=85,预告下一圈。须持有 g.mu 或初始化期。
+func (g *Game) resetZoneLocked(now time.Time) {
+	g.zone = &brZone{
+		X: 0, Z: 0, R: brInitialRadius, Phase: 0, DPS: 2,
+		ShrinkAt: now.Add(brShrinkEvery),
+	}
+	g.planNextZoneLocked()
+}
+
+// planNextZoneLocked 计算下一圈:半径 x0.62,中心在当前圈内随机偏移
+// (偏移量保证下一圈仍在当前圈内)。须持有 g.mu 或初始化期。
+func (g *Game) planNextZoneLocked() {
+	z := g.zone
+	z.NextR = math.Max(z.R*brShrinkFactor, brMinRadius)
+	maxOff := math.Max(z.R-z.NextR, 0) * 0.7
+	ang := rand.Float64() * 2 * math.Pi
+	off := rand.Float64() * maxOff
+	z.NextX = clamp(z.X+math.Cos(ang)*off, mapMinX, mapMaxX)
+	z.NextZ = clamp(z.Z+math.Sin(ang)*off, mapMinZ, mapMaxZ)
+}
+
+// brSpawn 大逃杀环形出生点(12 个槽位绕地图外围,经碰撞推挤保证建筑外)。
+func (g *Game) brSpawn(slot int) (float64, float64) {
+	ang := float64(slot%brTotalPlayers) / brTotalPlayers * 2 * math.Pi
+	x := math.Cos(ang) * 48
+	z := math.Sin(ang) * 40
+	return resolveCircle(g.def, x, z, playerRadius)
+}
+
+// ensureBRLocked 大逃杀 AI 填充:真人+AI 总参战者 = 12。玩家加入时
+// 顶替一个 AI(优先移除已死亡的);新局/重置时补满。须持有 g.mu 或初始化期。
+func (g *Game) ensureBRLocked() {
+	wantAI := brTotalPlayers - len(g.players)
+	if wantAI < 0 {
+		wantAI = 0
+	}
+	for len(g.enemies) > wantAI {
+		idx := -1
+		for i, e := range g.enemies {
+			if !e.Alive {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			idx = len(g.enemies) - 1
+		}
+		g.enemies = append(g.enemies[:idx], g.enemies[idx+1:]...)
+	}
+	for len(g.enemies) < wantAI {
+		slot := len(g.players) + len(g.enemies)
+		x, z := g.brSpawn(slot)
+		e := &Enemy{
+			ID: g.nextEnemyID, Team: "red",
+			Name:   fmt.Sprintf("AI-%d", g.nextEnemyID+1),
+			SpawnX: x, SpawnZ: z, X: x, Z: z,
+			HP: enemyMaxHP, MaxHP: enemyMaxHP, Alive: true, State: "patrol",
+			ShootCD: 0.5 + rand.Float64()*0.7,
+		}
+		g.nextEnemyID++
+		g.pickWaypoint(e)
+		g.enemies = append(g.enemies, e)
+	}
+}
+
+// brTeamKey 大逃杀队伍标识:组队同 party 为一队,单人自成一队。
+func brTeamKey(p *Player) string {
+	if p.Party != "" {
+		return "party:" + p.Party
+	}
+	return fmt.Sprintf("solo:%d", p.ID)
+}
+
+// brAliveLocked 大逃杀存活参战者数(真人+AI)与存活队伍数。须持有 g.mu。
+func (g *Game) brAliveLocked() (aliveCount, aliveTeams int) {
+	teams := make(map[string]bool)
+	for _, p := range g.players {
+		if p.Alive {
+			aliveCount++
+			teams[brTeamKey(p)] = true
 		}
 	}
+	for _, e := range g.enemies {
+		if e.Alive {
+			aliveCount++
+			teams[fmt.Sprintf("ai:%d", e.ID)] = true
+		}
+	}
+	return aliveCount, len(teams)
+}
+
+// checkBREndLocked 大逃杀结算判定:只剩 1 队(或全灭)且有真人参战时
+// 广播 br_end{winner,placement},排期自动开新局。须持有 g.mu。
+func (g *Game) checkBREndLocked(now time.Time) []map[string]any {
+	if g.mode != modeBattleRoyale || g.zone == nil || g.zone.Ended || len(g.players) == 0 {
+		return nil
+	}
+	aliveCount, aliveTeams := g.brAliveLocked()
+	if aliveTeams > 1 {
+		return nil
+	}
+	g.zone.Ended = true
+	g.zone.ResetAt = now.Add(brResetDelay)
+	winner, winnerTeam := "", ""
+	for _, p := range g.players {
+		if p.Alive {
+			winner, winnerTeam = p.Name, brTeamKey(p)
+			p.Placement = 1
+		}
+	}
+	if winner == "" {
+		for _, e := range g.enemies {
+			if e.Alive {
+				winner, winnerTeam = e.Name, fmt.Sprintf("ai:%d", e.ID)
+				break
+			}
+		}
+	}
+	g.zone.Winner, g.zone.WinnerTeam = winner, winnerTeam
+	return []map[string]any{event("br_end", map[string]any{
+		"winner": winner, "winner_team": winnerTeam,
+		"placement": 1, "alive_count": aliveCount,
+	})}
+}
+
+// resetBRLocked 大逃杀开新局:毒圈/物资/食物重置,AI 重新填充,现有
+// 玩家环形出生点满状态复活并广播 respawn。须持有 g.mu。
+func (g *Game) resetBRLocked(now time.Time) []map[string]any {
+	g.buildCratesFoodsLocked()
+	g.resetZoneLocked(now)
+	g.enemies = nil
+	g.ensureBRLocked()
+	var events []map[string]any
+	ids := make([]int, 0, len(g.players))
+	for id := range g.players {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	partyBase := make(map[string][2]float64)
+	for slot, id := range ids {
+		p := g.players[id]
+		x, z := g.brSpawn(slot)
+		if p.Party != "" {
+			if base, ok := partyBase[p.Party]; ok {
+				x, z = resolveCircle(g.def, base[0]+float64(slot)*1.6, base[1], playerRadius)
+			} else {
+				partyBase[p.Party] = [2]float64{x, z}
+			}
+		}
+		p.X, p.Z, p.Y = x, z, eyeHeight
+		p.prevX, p.prevZ = x, z
+		p.HP, p.Alive, p.Extracted = playerMaxHP, true, false
+		p.Stamina, p.Hunger = staminaMax, hungerMax
+		p.Armor, p.WeaponLv, p.Placement = 0, 1, 0
+		p.RespawnAt = time.Time{}
+		events = append(events, event("respawn", map[string]any{
+			"player": p.ID,
+			"spawn":  [3]float64{round2(p.X), eyeHeight, round2(p.Z)},
+		}))
+	}
+	events = append(events, event("br_start", map[string]any{
+		"alive_count": brTotalPlayers,
+	}))
+	return events
 }
 
 // setMapLocked 切换房间地图并按新图重置世界(空房间首个加入者定图时调用)。
@@ -559,9 +984,13 @@ func (g *Game) resetRoomLocked() {
 	switch g.mode {
 	case modeTeam5v5:
 		g.scoreBlue, g.scoreRed = 0, 0
+		g.resetFoodsLocked()
 		g.resetTeamPositionsLocked()
 	case modeSurvival:
+		g.resetFoodsLocked()
 		g.spawnWaveLocked(1)
+	case modeBattleRoyale:
+		g.resetBRLocked(time.Now())
 	default:
 		g.rebuildWorldLocked()
 	}
@@ -765,6 +1194,10 @@ func (g *Game) describeEventLocked(kind string, ev map[string]any) string {
 		return fmt.Sprintf("生存波次推进到第 %v 波", ev["wave"])
 	case "match_end":
 		return fmt.Sprintf("团队竞技比赛结束,比分 %v : %v", ev["score_blue"], ev["score_red"])
+	case "br_end":
+		return fmt.Sprintf("大逃杀结束,胜者 %v", ev["winner"])
+	case "eat":
+		return fmt.Sprintf("%s 吃了食物(%v)", nameOf("player"), ev["kind"])
 	}
 	return ""
 }
@@ -815,6 +1248,8 @@ func (g *Game) addPlayerParty(name string, c *Conn, reqMap, party string) *Playe
 		team = "blue"
 		x, z = teamSpawn("blue", len(g.players))
 		x, z = resolveCircle(g.def, x, z, playerRadius)
+	} else if g.mode == modeBattleRoyale && party == "" {
+		x, z = g.brSpawn(len(g.players)) // 大逃杀环形出生,单人分散
 	} else if party != "" {
 		// 组队同出生点组:靠已入场的首名队友落点横向排开
 		slot := 0
@@ -828,12 +1263,16 @@ func (g *Game) addPlayerParty(name string, c *Conn, reqMap, party string) *Playe
 		}
 		if slot > 0 {
 			x, z = resolveCircle(g.def, x+float64(slot)*1.6, z, playerRadius)
+		} else if g.mode == modeBattleRoyale {
+			x, z = g.brSpawn(len(g.players)) // 组队首人环形出生,队友靠拢
 		}
 	}
 	p := &Player{
 		ID: g.nextID, Name: name, Team: team, Party: party,
 		X: x, Y: eyeHeight, Z: z,
 		HP: playerMaxHP, Alive: true,
+		Stamina: staminaMax, Hunger: hungerMax, WeaponLv: 1,
+		prevX: x, prevZ: z,
 		conn: c,
 	}
 	g.nextID++
@@ -844,6 +1283,9 @@ func (g *Game) addPlayerParty(name string, c *Conn, reqMap, party string) *Playe
 	if g.mode == modeTeam5v5 {
 		g.ensureTeamAILocked() // 玩家顶替一个蓝队 AI
 	}
+	if g.mode == modeBattleRoyale {
+		g.ensureBRLocked() // 玩家顶替一个 AI,总参战者保持 12
+	}
 	log.Printf("玩家加入: %s (id=%d, mode=%s, map=%s), 当前房间在线 %d", p.Name, p.ID, g.mode, g.mapID, len(g.players))
 	return p
 }
@@ -851,16 +1293,24 @@ func (g *Game) addPlayerParty(name string, c *Conn, reqMap, party string) *Playe
 func (g *Game) removePlayer(id int) {
 	g.mu.Lock()
 	p, ok := g.players[id]
+	var endEvents []map[string]any
 	if ok {
 		delete(g.players, id)
 		if g.mode == modeTeam5v5 {
 			g.ensureTeamAILocked() // 玩家离开,蓝队 AI 补回
+		}
+		if g.mode == modeBattleRoyale {
+			// 离开视为淘汰:可能只剩一队,触发结算(不补 AI)
+			endEvents = g.checkBREndLocked(time.Now())
 		}
 		log.Printf("玩家离开: %s (id=%d, mode=%s), 当前房间在线 %d", p.Name, id, g.mode, len(g.players))
 	}
 	g.mu.Unlock()
 	if ok {
 		g.broadcastEvent(event("leave", map[string]any{"player": id, "name": p.Name}), 0)
+		for _, ev := range endEvents {
+			g.broadcastEvent(ev, 0)
+		}
 	}
 }
 
@@ -880,7 +1330,14 @@ func (g *Game) markReady(id int) {
 // 新位置深入建筑内部时推回边缘(防穿墙作弊);只推到刚好贴墙,正常延迟下
 // 的轻微压墙只产生小幅修正,不会把正常玩家弹飞。hp 以服务端为准,忽略。
 // 死亡/已撤离期间忽略位置更新,防止尸体移动、撤离后漂移。
+// 体力/饱食:state 带 sprint 字段以字段为准,否则速度 >5.5m/s 推断冲刺;
+// 跳跃(jump 字段或 y 抬升边沿)扣 8 体力;体力耗尽/饱食<20 时位置
+// 校验限速钳制(按距上一 state 的时间算最大位移)。
 func (g *Game) handleState(id int, m *clientMsg) {
+	g.handleStateAt(id, m, time.Now())
+}
+
+func (g *Game) handleStateAt(id int, m *clientMsg, now time.Time) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	p, ok := g.players[id]
@@ -889,20 +1346,131 @@ func (g *Game) handleState(id int, m *clientMsg) {
 	}
 	x := clamp(m.X, mapMinX, mapMaxX)
 	z := clamp(m.Z, mapMinZ, mapMaxZ)
-	p.X, p.Z = resolveCircle(g.def, x, z, playerRadius)
+	x, z = resolveCircle(g.def, x, z, playerRadius)
+
+	dt := now.Sub(p.lastStateAt).Seconds()
+	speed := 0.0
+	if !p.lastStateAt.IsZero() && dt > 0.01 && dt < 2 {
+		speed = distXZ(p.prevX, p.prevZ, x, z) / dt
+	}
+	// 冲刺判定:sprint 字段优先,否则按速度推断
+	if m.Sprint != nil {
+		p.sprinting = *m.Sprint && speed > 1
+	} else {
+		p.sprinting = speed > sprintSpeedThresh
+	}
+	if p.Stamina <= 0 {
+		p.sprinting = false // 体力耗尽不能冲刺
+	}
+	// 限速钳制:体力耗尽或饥饿减速时,位移不得超过限速 x 时间(+容差)
+	maxSpeed := 0.0
+	if p.Stamina <= 0 {
+		maxSpeed = exhaustedMaxSpeed
+	}
+	if p.Hunger < hungerSlowBelow {
+		maxSpeed = hungerSlowMaxSpeed
+	}
+	if maxSpeed > 0 && !p.lastStateAt.IsZero() && dt > 0.01 && dt < 2 {
+		allowed := maxSpeed*dt + 0.6
+		if d := distXZ(p.prevX, p.prevZ, x, z); d > allowed {
+			ratio := allowed / d
+			x = p.prevX + (x-p.prevX)*ratio
+			z = p.prevZ + (z-p.prevZ)*ratio
+			x, z = resolveCircle(g.def, x, z, playerRadius)
+		}
+	}
+	// 跳跃扣体力:jump 字段边沿或 y 明显抬升(眼高 1.7,跳起 >2.05)
+	jumping := m.Y > eyeHeight+0.35 || (m.Jump != nil && *m.Jump)
+	if jumping && !p.airborne {
+		p.Stamina = clamp(p.Stamina-staminaJumpCost, 0, staminaMax)
+		p.regenAt = now.Add(staminaRegenDelay)
+	}
+	p.airborne = jumping
+
+	p.X, p.Z = x, z
+	p.prevX, p.prevZ = x, z
+	p.lastStateAt = now
 	p.Y = clamp(m.Y, 0, 10)
 	p.Yaw = m.Yaw
 	p.Pitch = clamp(m.Pitch, -1.55, 1.55)
 }
 
+// updateVitalsLocked 推进一名玩家的体力/饱食 dt 秒,返回待广播事件
+// (饥饿扣血/死亡)。须持有 g.mu。
+func (g *Game) updateVitalsLocked(p *Player, dt float64, now time.Time) []map[string]any {
+	if !p.Alive || dt <= 0 {
+		return nil
+	}
+	sprinting := p.sprinting && now.Sub(p.lastStateAt) < 600*time.Millisecond
+	if sprinting && p.Stamina > 0 {
+		p.Stamina = clamp(p.Stamina-staminaSprintDrain*dt, 0, staminaMax)
+		p.regenAt = now.Add(staminaRegenDelay) // 停冲 1 秒后才回复
+	} else if !now.Before(p.regenAt) {
+		p.Stamina = clamp(p.Stamina+staminaRegen*dt, 0, staminaMax)
+	}
+	// 饱食:每 20 秒 -1,冲刺额外同速叠加(即冲刺时双倍消耗)
+	decay := dt / hungerDecaySec
+	if sprinting {
+		decay *= 2
+	}
+	p.Hunger = clamp(p.Hunger-decay, 0, hungerMax)
+	if p.Hunger > 0 {
+		p.starveAcc = 0
+		return nil
+	}
+	p.starveAcc += dt
+	var events []map[string]any
+	for p.starveAcc >= starveInterval && p.Alive {
+		p.starveAcc -= starveInterval
+		events = append(events, g.damagePlayerLocked(p, starveDamage, "", now)...)
+	}
+	return events
+}
+
+// handleEat 吃食物:存活、食物可拾取、距离 <3m 才生效;补充饱食
+// (bread 30/water 20/can 50),60 秒后刷新,snapshot foods 同步消失。
+func (g *Game) handleEat(id, foodID int) {
+	g.handleEatAt(id, foodID, time.Now())
+}
+
+func (g *Game) handleEatAt(id, foodID int, now time.Time) {
+	g.mu.Lock()
+	p, ok := g.players[id]
+	if !ok || !p.Alive || foodID < 0 || foodID >= len(g.foods) {
+		g.mu.Unlock()
+		return
+	}
+	f := g.foods[foodID]
+	if !f.Available || distXZ(p.X, p.Z, f.X, f.Z) > foodEatRadius {
+		g.mu.Unlock()
+		return
+	}
+	f.Available = false
+	f.RespawnAt = now.Add(foodRespawn)
+	p.Hunger = clamp(p.Hunger+foodValues[f.Kind], 0, hungerMax)
+	hunger := int(math.Round(p.Hunger))
+	kind := f.Kind
+	g.mu.Unlock()
+
+	g.broadcastEvent(event("eat", map[string]any{
+		"player": id, "food_id": foodID, "kind": kind, "hunger": hunger,
+	}), 0)
+}
+
 // rayHitEnemy 射线与敌人竖直圆柱(半径 0.5、高 1.8)的求交。
 // 返回命中距离 t 与命中点 y。方向须已归一化。
 func rayHitEnemy(ox, oy, oz, dx, dy, dz float64, e *Enemy) (float64, float64, bool) {
+	return rayHitCylinder(ox, oy, oz, dx, dy, dz, e.X, e.Z)
+}
+
+// rayHitCylinder 射线与竖直圆柱(圆心 cx,cz,半径 0.5、高 1.8)求交,
+// 敌人与大逃杀真人玩家共用。方向须已归一化。
+func rayHitCylinder(ox, oy, oz, dx, dy, dz, cx, cz float64) (float64, float64, bool) {
 	const maxRange = 160.0
 	best := math.Inf(1)
 
 	// 侧面:xz 平面射线-圆求交
-	fx, fz := ox-e.X, oz-e.Z
+	fx, fz := ox-cx, oz-cz
 	a := dx*dx + dz*dz
 	if a > 1e-9 {
 		b := 2 * (fx*dx + fz*dz)
@@ -931,7 +1499,7 @@ func rayHitEnemy(ox, oy, oz, dx, dy, dz float64, e *Enemy) (float64, float64, bo
 			if t < 0 || t >= best {
 				continue
 			}
-			hx, hz := ox+dx*t-e.X, oz+dz*t-e.Z
+			hx, hz := ox+dx*t-cx, oz+dz*t-cz
 			if hx*hx+hz*hz <= enemyRadius*enemyRadius {
 				best = t
 			}
@@ -976,6 +1544,9 @@ func (g *Game) damageEnemyLocked(e *Enemy, amount int, by int, byTeam string, no
 		event("enemy_dead", map[string]any{"enemy": e.ID, "by": by, "team": e.Team}),
 	}
 	switch g.mode {
+	case modeBattleRoyale:
+		e.RespawnAt = time.Time{} // 大逃杀淘汰不复活
+		events = append(events, g.checkBREndLocked(now)...)
 	case modeTeam5v5:
 		e.RespawnAt = now.Add(aiRespawnTeam)
 		if e.Team == "red" {
@@ -1002,28 +1573,80 @@ func (g *Game) damageEnemyLocked(e *Enemy, amount int, by int, byTeam string, no
 
 // damagePlayerLocked 对玩家造成伤害,返回待广播事件。须持有 g.mu。
 // byTeam 为攻击者队伍;team5v5 玩家被红队击杀时红队得分。
-// 玩家死亡 5s 后复活(survival 的 player_dead 带 wave 作为结算信息)。
+// 玩家死亡 5s 后复活(survival 的 player_dead 带 wave 作为结算信息);
+// 大逃杀死亡不复活,带 placement/spectate 观战提示并判定结算。
 func (g *Game) damagePlayerLocked(p *Player, dmg int, byTeam string, now time.Time) []map[string]any {
+	return g.damagePlayerByLocked(p, dmg, byTeam, 0, false, now)
+}
+
+// damagePlayerByLocked 同 damagePlayerLocked,另带击杀者玩家 id(by,
+// 大逃杀击杀计数)与护甲减伤标记(armored:大逃杀枪击伤害按护甲
+// 百分比减伤,毒圈/饥饿伤害不减)。须持有 g.mu。
+func (g *Game) damagePlayerByLocked(p *Player, dmg int, byTeam string, by int, armored bool, now time.Time) []map[string]any {
 	if !p.Alive {
 		return nil
+	}
+	if armored && p.Armor > 0 {
+		dmg = int(math.Round(float64(dmg) * float64(100-p.Armor) / 100))
+		if dmg < 1 {
+			dmg = 1
+		}
 	}
 	p.HP -= dmg
 	if p.HP > 0 {
 		return []map[string]any{event("player_hit", map[string]any{
-			"player": p.ID, "hp": p.HP, "dmg": dmg,
+			"player": p.ID, "hp": p.HP, "dmg": dmg, "by": by,
 		})}
 	}
 	p.HP = 0
 	p.Alive = false
 	p.Deaths++
-	p.RespawnAt = now.Add(playerRespawn)
-	dead := map[string]any{"player": p.ID}
+	if by != 0 && by != p.ID {
+		if killer, ok := g.players[by]; ok {
+			killer.Kills++
+		}
+	}
+	dead := map[string]any{"player": p.ID, "by": by}
 	if g.mode == modeSurvival {
 		dead["wave"] = g.wave
 	}
+	if g.mode == modeBattleRoyale {
+		p.RespawnAt = time.Time{} // 淘汰观战,不复活
+		// 本队是否全灭:全灭则定名次 = 存活队伍数+1
+		teamAlive := false
+		for _, o := range g.players {
+			if o.Alive && brTeamKey(o) == brTeamKey(p) {
+				teamAlive = true
+				break
+			}
+		}
+		if !teamAlive {
+			_, aliveTeams := g.brAliveLocked()
+			p.Placement = aliveTeams + 1
+			for _, o := range g.players {
+				if brTeamKey(o) == brTeamKey(p) && o.Placement == 0 {
+					o.Placement = p.Placement
+				}
+			}
+		}
+		dead["placement"] = p.Placement
+		dead["spectate"] = true
+		aliveCount, _ := g.brAliveLocked()
+		dead["alive_count"] = aliveCount
+	} else {
+		p.RespawnAt = now.Add(playerRespawn)
+	}
 	events := []map[string]any{
-		event("player_hit", map[string]any{"player": p.ID, "hp": 0, "dmg": dmg}),
+		event("player_hit", map[string]any{"player": p.ID, "hp": 0, "dmg": dmg, "by": by}),
 		event("player_dead", dead),
+	}
+	if g.mode == modeBattleRoyale {
+		if p.Placement > 0 {
+			events = append(events, event("br_eliminated", map[string]any{
+				"player": p.ID, "name": p.Name, "placement": p.Placement,
+			}))
+		}
+		events = append(events, g.checkBREndLocked(now)...)
 	}
 	if g.mode == modeTeam5v5 && byTeam == "red" {
 		g.scoreRed++
@@ -1034,7 +1657,9 @@ func (g *Game) damagePlayerLocked(p *Player, dmg int, byTeam string, now time.Ti
 }
 
 // handleShoot 服务端射线判定:广播 shot,命中最近的存活敌人则扣血并广播 hit,
-// 爆头(y>1.55)伤害 x2。team5v5 只命中红队 AI(无友军伤害),击杀计分。
+// 爆头(y>1.55)伤害 x2。team5v5 只命中红队 AI(无友军伤害),击杀计分;
+// battleroyale 额外可命中真人玩家(同队免伤,护甲减伤,武器等级加成),
+// 其他模式玩家互射不生效。
 func (g *Game) handleShoot(id int, m *clientMsg) {
 	dx, dy, dz := m.DX, m.DY, m.DZ
 	l := math.Sqrt(dx*dx + dy*dy + dz*dz)
@@ -1066,7 +1691,11 @@ func (g *Game) handleShoot(id int, m *clientMsg) {
 		"dx": round2(dx), "dy": round2(dy), "dz": round2(dz),
 	})}
 
+	if g.mode == modeBattleRoyale && p.WeaponLv > 1 {
+		dmg *= 1 + 0.25*float64(p.WeaponLv-1) // 物资箱武器升级加成
+	}
 	var hitEnemy *Enemy
+	var hitPlayer *Player
 	hitT, hitY := math.Inf(1), 0.0
 	for _, e := range g.enemies {
 		if !e.Alive {
@@ -1076,16 +1705,35 @@ func (g *Game) handleShoot(id int, m *clientMsg) {
 			continue // 无友军伤害:蓝队 AI 不可被玩家命中
 		}
 		if t, y, hit := rayHitEnemy(ox, oy, oz, dx, dy, dz, e); hit && t < hitT {
-			hitEnemy, hitT, hitY = e, t, y
+			hitEnemy, hitPlayer, hitT, hitY = e, nil, t, y
 		}
 	}
-	if hitEnemy != nil {
+	if g.mode == modeBattleRoyale {
+		// 真人互射:命中其他玩家(组队同队免伤),取最近者
+		for _, o := range g.players {
+			if !o.Alive || o.ID == id {
+				continue
+			}
+			if p.Party != "" && o.Party == p.Party {
+				continue // 同队免伤
+			}
+			if t, y, hit := rayHitCylinder(ox, oy, oz, dx, dy, dz, o.X, o.Z); hit && t < hitT {
+				hitEnemy, hitPlayer, hitT, hitY = nil, o, t, y
+			}
+		}
+	}
+	if hitEnemy != nil || hitPlayer != nil {
 		amount := dmg
 		if hitY > headshotY {
 			amount *= 2
 		}
-		events = append(events, g.damageEnemyLocked(
-			hitEnemy, int(math.Round(amount)), id, p.Team, time.Now())...)
+		if hitEnemy != nil {
+			events = append(events, g.damageEnemyLocked(
+				hitEnemy, int(math.Round(amount)), id, p.Team, time.Now())...)
+		} else {
+			events = append(events, g.damagePlayerByLocked(
+				hitPlayer, int(math.Round(amount)), p.Team, id, true, time.Now())...)
+		}
 	}
 	g.mu.Unlock()
 
@@ -1094,12 +1742,13 @@ func (g *Game) handleShoot(id int, m *clientMsg) {
 	}
 }
 
-// handleLoot 距离 <=4m 且未开启则开启:随机金币 60-300 + 随机物品,广播。
-// 全部开启后 60s 重置。
+// handleLoot 距离 <=4m 且未开启则开启:搜打撤随机金币 60-300 + 随机
+// 物品;大逃杀随机武器升级/护甲/食物(loot 事件带 weapon_lv/armor/
+// hunger)。全部开启后 60s 重置(大逃杀不重置,新局重置)。
 func (g *Game) handleLoot(id int, crateID int) {
 	g.mu.Lock()
 	p, ok := g.players[id]
-	if g.mode != modeExtraction || !ok || !p.Alive || crateID < 0 || crateID >= len(g.crates) {
+	if (g.mode != modeExtraction && g.mode != modeBattleRoyale) || !ok || !p.Alive || crateID < 0 || crateID >= len(g.crates) {
 		g.mu.Unlock()
 		return
 	}
@@ -1109,9 +1758,31 @@ func (g *Game) handleLoot(id int, crateID int) {
 		return
 	}
 	c.Opened = true
-	coins := 60 + rand.Intn(241)
-	p.Coins += coins
-	item := lootItems[rand.Intn(len(lootItems))]
+	coins := 0
+	item := ""
+	extra := map[string]any{}
+	if g.mode == modeBattleRoyale {
+		switch rand.Intn(3) {
+		case 0:
+			if p.WeaponLv < 3 {
+				p.WeaponLv++
+			}
+			item = fmt.Sprintf("武器升级 Lv%d", p.WeaponLv)
+		case 1:
+			p.Armor = int(clamp(float64(p.Armor+15), 0, 50))
+			item = "护甲 +15"
+		default:
+			p.Hunger = clamp(p.Hunger+40, 0, hungerMax)
+			item = "军用口粮"
+		}
+		extra["weapon_lv"] = p.WeaponLv
+		extra["armor"] = p.Armor
+		extra["hunger"] = int(math.Round(p.Hunger))
+	} else {
+		coins = 60 + rand.Intn(241)
+		p.Coins += coins
+		item = lootItems[rand.Intn(len(lootItems))]
+	}
 	allOpened := true
 	for _, other := range g.crates {
 		if !other.Opened {
@@ -1119,14 +1790,18 @@ func (g *Game) handleLoot(id int, crateID int) {
 			break
 		}
 	}
-	if allOpened {
+	if allOpened && g.mode == modeExtraction {
 		g.cratesResetA = time.Now().Add(crateReset)
 	}
 	g.mu.Unlock()
 
-	g.broadcastEvent(event("loot", map[string]any{
+	ev := event("loot", map[string]any{
 		"crate": crateID, "by": id, "coins": coins, "item": item,
-	}), 0)
+	})
+	for k, v := range extra {
+		ev[k] = v
+	}
+	g.broadcastEvent(ev, 0)
 }
 
 // handleExtract 在撤离点半径内且存活:广播 extracted,标记已撤离,5s 后重生。
@@ -1217,6 +1892,7 @@ type combatTarget struct {
 //   - survival:仇恨优先,否则最近存活玩家(不限距离,波次主动进攻)。
 //   - team5v5:最近的敌方单位(红队打玩家+蓝队 AI,蓝队 AI 打红队 AI),
 //     不限距离,双方主动推进交火。
+//   - battleroyale:仇恨优先,否则 35m 内最近对手(真人或其他 AI)。
 func (g *Game) pickTargetLocked(e *Enemy, now time.Time) (*combatTarget, float64) {
 	if g.mode == modeTeam5v5 {
 		var best *combatTarget
@@ -1236,6 +1912,33 @@ func (g *Game) pickTargetLocked(e *Enemy, now time.Time) (*combatTarget, float64
 		for _, o := range g.enemies {
 			if o.Alive && o.Team != "" && o.Team != e.Team {
 				consider(&combatTarget{enemy: o, x: o.X, z: o.Z})
+			}
+		}
+		return best, bestDist
+	}
+
+	if g.mode == modeBattleRoyale {
+		// 大逃杀 AI:仇恨优先,否则 35m 内最近的对手(真人或其他 AI)
+		if e.AggroID != 0 && now.Before(e.AggroTill) {
+			if p, ok := g.players[e.AggroID]; ok && p.Alive {
+				return &combatTarget{player: p, x: p.X, z: p.Z}, distXZ(e.X, e.Z, p.X, p.Z)
+			}
+		}
+		e.AggroID = 0
+		var best *combatTarget
+		bestDist := math.Inf(1)
+		for _, p := range g.players {
+			if p.Alive {
+				if d := distXZ(e.X, e.Z, p.X, p.Z); d < bestDist && d < enemySight {
+					best, bestDist = &combatTarget{player: p, x: p.X, z: p.Z}, d
+				}
+			}
+		}
+		for _, o := range g.enemies {
+			if o.Alive && o.ID != e.ID {
+				if d := distXZ(e.X, e.Z, o.X, o.Z); d < bestDist && d < enemySight {
+					best, bestDist = &combatTarget{enemy: o, x: o.X, z: o.Z}, d
+				}
 			}
 		}
 		return best, bestDist
@@ -1278,6 +1981,30 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 		g.cratesResetA = time.Time{}
 	}
 
+	// 食物刷新:拾取后 60s 恢复可拾取
+	for _, f := range g.foods {
+		if !f.Available && !f.RespawnAt.IsZero() && !now.Before(f.RespawnAt) {
+			f.Available = true
+			f.RespawnAt = time.Time{}
+		}
+	}
+
+	// 体力/饱食推进(服务端权威)
+	for _, p := range g.players {
+		events = append(events, g.updateVitalsLocked(p, dt, now)...)
+	}
+
+	// 大逃杀:结算后自动开新局;毒圈收缩与圈外扣血
+	if g.mode == modeBattleRoyale && g.zone != nil {
+		if g.zone.Ended {
+			if len(g.players) > 0 && !now.Before(g.zone.ResetAt) {
+				events = append(events, g.resetBRLocked(now)...)
+			}
+		} else {
+			events = append(events, g.stepZoneLocked(dt, now)...)
+		}
+	}
+
 	// 玩家复活(死亡/撤离 5s 后,出生区满血;team5v5 回蓝队出生点)
 	for _, p := range g.players {
 		if !p.Alive && !p.RespawnAt.IsZero() && !now.Before(p.RespawnAt) {
@@ -1291,6 +2018,8 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 			p.HP = playerMaxHP
 			p.Alive = true
 			p.Extracted = false
+			p.Stamina, p.Hunger = staminaMax, hungerMax
+			p.prevX, p.prevZ = p.X, p.Z
 			p.RespawnAt = time.Time{}
 			// 补充事件:告知客户端把本地玩家瞬移到 spawn;不认识的客户端忽略即可,
 			// 也可凭 snapshot 里 alive 由 false 变 true + 位置跳变自行对齐。
@@ -1304,7 +2033,7 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 	for _, e := range g.enemies {
 		if !e.Alive {
 			// survival 波次内不复活(RespawnAt 为零值);其余模式到时回出生点满血
-			if g.mode != modeSurvival && !e.RespawnAt.IsZero() && !now.Before(e.RespawnAt) {
+			if g.mode != modeSurvival && g.mode != modeBattleRoyale && !e.RespawnAt.IsZero() && !now.Before(e.RespawnAt) {
 				e.X, e.Z = resolveCircle(g.def, e.SpawnX, e.SpawnZ, enemyRadius)
 				e.HP = e.MaxHP
 				e.Alive = true
@@ -1332,7 +2061,7 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 				if rand.Float64() < hitChance {
 					dmg := 8 + rand.Intn(9)
 					if target.player != nil {
-						events = append(events, g.damagePlayerLocked(target.player, dmg, e.Team, now)...)
+						events = append(events, g.damagePlayerByLocked(target.player, dmg, e.Team, 0, g.mode == modeBattleRoyale, now)...)
 					} else if target.enemy != nil {
 						events = append(events, g.damageEnemyLocked(target.enemy, dmg, 0, e.Team, now)...)
 					}
@@ -1355,6 +2084,56 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 	return events
 }
 
+// stepZoneLocked 大逃杀毒圈推进:到时收缩到下一圈(phase+1,圈外
+// 每秒扣血递增),圈外真人/AI 每秒扣 DPS 点血。须持有 g.mu。
+func (g *Game) stepZoneLocked(dt float64, now time.Time) []map[string]any {
+	z := g.zone
+	var events []map[string]any
+	if !now.Before(z.ShrinkAt) && z.R > brMinRadius {
+		z.X, z.Z, z.R = z.NextX, z.NextZ, z.NextR
+		z.Phase++
+		z.DPS = 2 + float64(z.Phase)*2 // 圈外扣血递增:4,6,8...
+		z.ShrinkAt = now.Add(brShrinkEvery)
+		g.planNextZoneLocked()
+		aliveCount, _ := g.brAliveLocked()
+		events = append(events, event("zone_shrink", map[string]any{
+			"x": round2(z.X), "z": round2(z.Z), "r": round2(z.R),
+			"next_x": round2(z.NextX), "next_z": round2(z.NextZ), "next_r": round2(z.NextR),
+			"phase": z.Phase, "dps": z.DPS, "alive_count": aliveCount,
+		}))
+	}
+	// 圈外扣血:每累计 1 秒扣 DPS(护甲不减)
+	for _, p := range g.players {
+		if !p.Alive {
+			continue
+		}
+		if distXZ(p.X, p.Z, z.X, z.Z) > z.R {
+			p.zoneAcc += dt
+			for p.zoneAcc >= 1 && p.Alive {
+				p.zoneAcc -= 1
+				events = append(events, g.damagePlayerLocked(p, int(z.DPS), "", now)...)
+			}
+		} else {
+			p.zoneAcc = 0
+		}
+	}
+	for _, e := range g.enemies {
+		if !e.Alive {
+			continue
+		}
+		if distXZ(e.X, e.Z, z.X, z.Z) > z.R {
+			e.zoneAcc += dt
+			for e.zoneAcc >= 1 && e.Alive {
+				e.zoneAcc -= 1
+				events = append(events, g.damageEnemyLocked(e, int(z.DPS), 0, "", now)...)
+			}
+		} else {
+			e.zoneAcc = 0
+		}
+	}
+	return events
+}
+
 // ---------------------------------------------------------------------------
 // Snapshot(10Hz 广播)
 // ---------------------------------------------------------------------------
@@ -1362,7 +2141,7 @@ func (g *Game) step(dt float64, now time.Time) []map[string]any {
 type snapshotPlayer struct {
 	ID        int     `json:"id"`
 	Name      string  `json:"name"`
-	Team      string  `json:"team,omitempty"` // team5v5: "blue"
+	Team      string  `json:"team,omitempty"`  // team5v5: "blue"
 	Party     string  `json:"party,omitempty"` // 组队队伍码,同队标识
 	X         float64 `json:"x"`
 	Y         float64 `json:"y"`
@@ -1372,6 +2151,13 @@ type snapshotPlayer struct {
 	HP        int     `json:"hp"`
 	Alive     bool    `json:"alive"`
 	Extracted bool    `json:"extracted"`
+	Stamina   int     `json:"stamina"`        // 体力 0-100
+	Hunger    int     `json:"hunger"`         // 饱食 0-100
+	Slow      bool    `json:"slow,omitempty"` // 饱食<20 减速提示
+	Kills     int     `json:"kills"`
+	Armor     int     `json:"armor,omitempty"`     // 大逃杀护甲
+	WeaponLv  int     `json:"weapon_lv,omitempty"` // 大逃杀武器等级
+	Placement int     `json:"placement,omitempty"` // 大逃杀淘汰名次
 }
 
 type snapshotEnemy struct {
@@ -1395,10 +2181,30 @@ type snapshotCrate struct {
 	Opened bool    `json:"opened"`
 }
 
+type snapshotFood struct {
+	ID   int     `json:"id"`
+	X    float64 `json:"x"`
+	Z    float64 `json:"z"`
+	Kind string  `json:"kind"` // bread|water|can
+}
+
+// snapshotZone 大逃杀毒圈(battleroyale 专用,其他模式 omitempty 不出现)。
+type snapshotZone struct {
+	X          float64 `json:"x"`
+	Z          float64 `json:"z"`
+	R          float64 `json:"r"`
+	NextX      float64 `json:"next_x"`
+	NextZ      float64 `json:"next_z"`
+	NextR      float64 `json:"next_r"`
+	Phase      int     `json:"phase"`
+	AliveCount int     `json:"alive_count"`
+}
+
 type snapshotMsg struct {
 	T            string `json:"t"`
 	Mode         string `json:"mode"`
-	Map          string `json:"map"` // 房间实际地图 id
+	Map          string `json:"map"`     // 房间实际地图 id
+	Sandbox      string `json:"sandbox"` // 所属沙盒名,如"沙盒-1"
 	Tick         int64  `json:"tick"`
 	PlayersCount int    `json:"players_count"`
 	// team5v5 模式状态(指针+omitempty:0 分也照常输出,其他模式不出现)
@@ -1409,9 +2215,12 @@ type snapshotMsg struct {
 	Wave        *int `json:"wave,omitempty"`
 	EnemiesLeft *int `json:"enemies_left,omitempty"`
 
+	Zone *snapshotZone `json:"zone,omitempty"` // battleroyale 毒圈
+
 	Players []snapshotPlayer `json:"players"`
 	Enemies []snapshotEnemy  `json:"enemies"`
 	Crates  []snapshotCrate  `json:"crates"`
+	Foods   []snapshotFood   `json:"foods"` // 当前可拾取食物
 }
 
 // snapshotLocked 构建当前房间 snapshot。须持有 g.mu。
@@ -1420,11 +2229,21 @@ func (g *Game) snapshotLocked() snapshotMsg {
 		T:            "snapshot",
 		Mode:         g.mode,
 		Map:          g.mapID,
+		Sandbox:      g.sandboxName,
 		Tick:         g.tick,
 		PlayersCount: len(g.players),
 		Players:      make([]snapshotPlayer, 0, len(g.players)),
 		Enemies:      make([]snapshotEnemy, 0, len(g.enemies)),
 		Crates:       make([]snapshotCrate, 0, len(g.crates)),
+		Foods:        make([]snapshotFood, 0, len(g.foods)),
+	}
+	if g.mode == modeBattleRoyale && g.zone != nil {
+		aliveCount, _ := g.brAliveLocked()
+		msg.Zone = &snapshotZone{
+			X: round2(g.zone.X), Z: round2(g.zone.Z), R: round2(g.zone.R),
+			NextX: round2(g.zone.NextX), NextZ: round2(g.zone.NextZ), NextR: round2(g.zone.NextR),
+			Phase: g.zone.Phase, AliveCount: aliveCount,
+		}
 	}
 	switch g.mode {
 	case modeTeam5v5:
@@ -1446,6 +2265,13 @@ func (g *Game) snapshotLocked() snapshotMsg {
 			X: round2(p.X), Y: round2(p.Y), Z: round2(p.Z),
 			Yaw: round2(p.Yaw), Pitch: round2(p.Pitch),
 			HP: p.HP, Alive: p.Alive, Extracted: p.Extracted,
+			Stamina:   int(math.Round(clamp(p.Stamina, 0, staminaMax))),
+			Hunger:    int(math.Round(clamp(p.Hunger, 0, hungerMax))),
+			Slow:      p.Hunger < hungerSlowBelow,
+			Kills:     p.Kills,
+			Armor:     p.Armor,
+			WeaponLv:  p.WeaponLv,
+			Placement: p.Placement,
 		})
 	}
 	for _, e := range g.enemies {
@@ -1459,6 +2285,13 @@ func (g *Game) snapshotLocked() snapshotMsg {
 		msg.Crates = append(msg.Crates, snapshotCrate{
 			ID: c.ID, X: c.X, Z: c.Z, Opened: c.Opened,
 		})
+	}
+	for _, f := range g.foods {
+		if f.Available {
+			msg.Foods = append(msg.Foods, snapshotFood{
+				ID: f.ID, X: f.X, Z: f.Z, Kind: f.Kind,
+			})
+		}
 	}
 	return msg
 }
@@ -1483,12 +2316,54 @@ func (g *Game) broadcastSnapshot() {
 // HTTP 服务与主循环
 // ---------------------------------------------------------------------------
 
+// Sandbox 一个沙盒:独立一组 4 模式房间(单进程内多沙盒,非多物理机)。
+type Sandbox struct {
+	ID       int
+	Name     string // "沙盒-1" 等
+	Rooms    map[string]*Game
+	initial  bool // 初始沙盒常驻不回收
+	reserved int  // 分配中预留名额(防并发超卖/误回收),sandboxMu 保护
+}
+
+// playerCount 沙盒总人数(4 房间合计,不含预留)。
+func (sb *Sandbox) playerCount() int {
+	n := 0
+	for _, g := range sb.Rooms {
+		g.mu.Lock()
+		n += len(g.players)
+		g.mu.Unlock()
+	}
+	return n
+}
+
+// pressure 沙盒压力分 0-100:人数利用率 60 分 + 房间 tick 耗时 40 分。
+func (sb *Sandbox) pressure() float64 {
+	players := sb.playerCount()
+	tickSum, tickN := 0.0, 0
+	for _, g := range sb.Rooms {
+		g.mu.Lock()
+		tickSum += g.tickMs
+		tickN++
+		g.mu.Unlock()
+	}
+	avgTick := 0.0
+	if tickN > 0 {
+		avgTick = tickSum / float64(tickN)
+	}
+	score := clamp(float64(players)/sandboxCapacity, 0, 1)*60 +
+		clamp(avgTick/40, 0, 1)*40
+	return math.Round(clamp(score, 0, 100)*10) / 10
+}
+
 type Server struct {
-	rooms     map[string]*Game // mode -> 独立房间/世界
-	webDir    string           // 网页版静态目录(含 index.html 时托管)
-	startedAt time.Time
-	done      chan struct{}
-	once      sync.Once
+	rooms         map[string]*Game // 兼容别名:沙盒-1 的房间组(mode -> 房间)
+	sandboxMu     sync.Mutex
+	sandboxes     []*Sandbox
+	nextSandboxID int
+	webDir        string // 网页版静态目录(含 index.html 时托管)
+	startedAt     time.Time
+	done          chan struct{}
+	once          sync.Once
 
 	// 网页版静态资源内容版本缓存:版本由文件内容哈希决定(见 webAssetVersion),
 	// sig 是文件 size+modtime 签名,签名不变时不重复哈希 35MB 的 wasm。
@@ -1520,9 +2395,9 @@ type Server struct {
 	loginFails map[string]*loginFailState
 
 	// 联机大厅组队:队伍码 -> 队伍(开局后解散,关系写入 Player.Party)
-	partyMu       sync.Mutex
-	parties       map[string]*party
-	nextMemberID  int
+	partyMu      sync.Mutex
+	parties      map[string]*party
+	nextMemberID int
 
 	// 内层看门狗:tick 停滞检测 + panic 恢复计数
 	wdMu          sync.Mutex
@@ -1543,11 +2418,7 @@ type adminEvent struct {
 
 func newServer() *Server {
 	s := &Server{
-		rooms: map[string]*Game{
-			modeExtraction: newGame(modeExtraction),
-			modeTeam5v5:    newGame(modeTeam5v5),
-			modeSurvival:   newGame(modeSurvival),
-		},
+		nextSandboxID: 1,
 		webDir:        "web",
 		startedAt:     time.Now(),
 		done:          make(chan struct{}),
@@ -1568,11 +2439,136 @@ func newServer() *Server {
 			log.Printf("PRESSURE_BUSY_THRESHOLD 无效 (%q),使用缺省 %.0f", v, defaultBusyThreshold)
 		}
 	}
-	for _, g := range s.rooms {
-		g.onEvent = s.recordEvent
+	// 沙盒池:初始 2 个沙盒常驻,满员自动扩容至上限 8 个
+	for i := 0; i < initialSandboxes; i++ {
+		s.sandboxes = append(s.sandboxes, s.newSandboxLocked(true))
 	}
-	s.recordEvent("", "server", "服务端启动,三房间就绪")
+	s.rooms = s.sandboxes[0].Rooms
+	s.recordEvent("", "server", fmt.Sprintf("服务端启动,%d 沙盒就绪(上限 %d,单沙盒 %d 人)", initialSandboxes, maxSandboxes, sandboxCapacity))
 	return s
+}
+
+// newSandboxLocked 新建沙盒(4 模式房间,snapshot/welcome 带沙盒名)。
+// 调用方须持有 sandboxMu 或初始化期。
+func (s *Server) newSandboxLocked(initial bool) *Sandbox {
+	sb := &Sandbox{
+		ID:      s.nextSandboxID,
+		Name:    fmt.Sprintf("沙盒-%d", s.nextSandboxID),
+		Rooms:   make(map[string]*Game, len(allModes)),
+		initial: initial,
+	}
+	s.nextSandboxID++
+	for _, mode := range allModes {
+		g := newGame(mode)
+		g.sandboxName = sb.Name
+		g.onEvent = s.recordEvent
+		sb.Rooms[mode] = g
+	}
+	return sb
+}
+
+// sandboxSnapshot 当前沙盒列表快照(不持锁遍历用)。
+func (s *Server) sandboxSnapshot() []*Sandbox {
+	s.sandboxMu.Lock()
+	defer s.sandboxMu.Unlock()
+	return append([]*Sandbox(nil), s.sandboxes...)
+}
+
+// allRooms 全部沙盒的全部房间(主循环/看门狗/status 遍历)。
+func (s *Server) allRooms() []*Game {
+	var rooms []*Game
+	for _, sb := range s.sandboxSnapshot() {
+		for _, mode := range allModes {
+			rooms = append(rooms, sb.Rooms[mode])
+		}
+	}
+	return rooms
+}
+
+// recycleSandboxesLocked 回收空的非初始沙盒(人数+预留均为 0)。
+// 须持有 sandboxMu。
+func (s *Server) recycleSandboxesLocked() {
+	kept := s.sandboxes[:0]
+	for _, sb := range s.sandboxes {
+		if !sb.initial && sb.reserved == 0 && sb.playerCount() == 0 {
+			log.Printf("沙盒回收: %s(空沙盒)", sb.Name)
+			s.recordEvent("", "sandbox", sb.Name+" 空闲回收")
+			continue
+		}
+		kept = append(kept, sb)
+	}
+	s.sandboxes = kept
+}
+
+// canAllocate 是否有沙盒能容纳 need 名玩家进入 mode 房间(含可扩容)。
+func (s *Server) canAllocate(mode string, need int) bool {
+	s.sandboxMu.Lock()
+	defer s.sandboxMu.Unlock()
+	s.recycleSandboxesLocked()
+	for _, sb := range s.sandboxes {
+		if sb.playerCount()+sb.reserved+need <= sandboxCapacity &&
+			sb.Rooms[mode].playerCount()+need <= maxPlayers {
+			return true
+		}
+	}
+	return len(s.sandboxes) < maxSandboxes && need <= sandboxCapacity
+}
+
+// allocateRoom 为 need 名玩家分配沙盒+mode 房间并预留名额,调用方
+// 入场后须 releaseReservation。分配规则:同模式已有人的沙盒优先
+// (避免把同一局玩家拆散到不同沙盒),其余按负载(人数+压力分)
+// 取最闲;现有沙盒全满且未达上限时自动扩新沙盒;无处可去返回 nil。
+func (s *Server) allocateRoom(mode string, need int) (*Sandbox, *Game) {
+	s.sandboxMu.Lock()
+	defer s.sandboxMu.Unlock()
+	s.recycleSandboxesLocked()
+	var best, bestAffinity *Sandbox
+	bestLoad, bestAffinityLoad := math.Inf(1), math.Inf(1)
+	for _, sb := range s.sandboxes {
+		players := sb.playerCount()
+		if players+sb.reserved+need > sandboxCapacity {
+			continue
+		}
+		roomPlayers := sb.Rooms[mode].playerCount()
+		if roomPlayers+need > maxPlayers {
+			continue
+		}
+		load := float64(players+sb.reserved) + sb.pressure()*0.1
+		if load < bestLoad {
+			best, bestLoad = sb, load
+		}
+		if roomPlayers > 0 && load < bestAffinityLoad {
+			bestAffinity, bestAffinityLoad = sb, load
+		}
+	}
+	chosen := bestAffinity
+	if chosen == nil {
+		chosen = best
+	}
+	if chosen == nil {
+		if len(s.sandboxes) >= maxSandboxes || need > sandboxCapacity {
+			return nil, nil
+		}
+		chosen = s.newSandboxLocked(false)
+		s.sandboxes = append(s.sandboxes, chosen)
+		log.Printf("沙盒扩容: 新建 %s(当前 %d/%d)", chosen.Name, len(s.sandboxes), maxSandboxes)
+		s.recordEvent("", "sandbox", "扩容新建 "+chosen.Name)
+	}
+	chosen.reserved += need
+	return chosen, chosen.Rooms[mode]
+}
+
+// releaseReservation 入场完成(或失败)后释放预留名额。
+func (s *Server) releaseReservation(sb *Sandbox, need int) {
+	if sb == nil {
+		return
+	}
+	s.sandboxMu.Lock()
+	sb.reserved -= need
+	if sb.reserved < 0 {
+		sb.reserved = 0
+	}
+	s.sandboxMu.Unlock()
 }
 
 // recordEvent 记一条管理页事件,只保留最近 100 条。
@@ -1587,7 +2583,7 @@ func (s *Server) recordEvent(room, kind, text string) {
 	}
 }
 
-// run 10Hz 推进三个房间的模拟 + snapshot 广播,直到 stop。
+// run 10Hz 推进全部沙盒房间的模拟 + snapshot 广播,直到 stop。
 // 同时启动内层看门狗 goroutine(每 5 秒检查房间 tick 停滞)。
 func (s *Server) run() {
 	go s.watchdogLoop()
@@ -1604,7 +2600,7 @@ func (s *Server) run() {
 			if dt > 0.25 {
 				dt = 0.25
 			}
-			for _, g := range s.rooms {
+			for _, g := range s.allRooms() {
 				s.tickRoom(g, dt, now)
 			}
 		}
@@ -1616,6 +2612,13 @@ func (s *Server) tickRoom(g *Game, dt float64, now time.Time) {
 	tickStart := time.Now()
 	defer func() {
 		ms := float64(time.Since(tickStart).Microseconds()) / 1000
+		g.mu.Lock()
+		if g.tickMs == 0 {
+			g.tickMs = ms
+		} else {
+			g.tickMs = g.tickMs*0.9 + ms*0.1
+		}
+		g.mu.Unlock()
 		s.pressureMu.Lock()
 		if s.tickAvgMs == 0 {
 			s.tickAvgMs = ms
@@ -1667,7 +2670,7 @@ func (s *Server) watchdogLoop() {
 	}
 }
 
-// checkWatchdog 一次停滞检查(可单测):停滞房间重置世界状态并记事件。
+// checkWatchdog 一次停滞检查(可单测,遍历全部沙盒):停滞房间重置世界状态并记事件。
 // 用 TryLock 避免房间锁被卡死时看门狗自己也挂住。
 func (s *Server) checkWatchdog(now time.Time) {
 	defer func() {
@@ -1679,32 +2682,39 @@ func (s *Server) checkWatchdog(now time.Time) {
 	s.wdChecks++
 	s.wdLastCheckAt = now
 	s.wdMu.Unlock()
-	for _, mode := range []string{modeExtraction, modeTeam5v5, modeSurvival} {
-		g := s.rooms[mode]
-		if !g.mu.TryLock() {
-			continue // 锁被占用(可能正 tick),下轮再看
-		}
-		stalled := now.Sub(g.lastTickAt) > 10*time.Second
-		if stalled {
-			g.recoverRoomLocked()
-			g.lastTickAt = now
-		}
-		g.mu.Unlock()
-		if stalled {
-			text := fmt.Sprintf("看门狗: %s 房间 tick 停滞超过 10 秒,已重置房间世界状态", roomNames[mode])
-			s.wdMu.Lock()
-			s.wdRecoveries++
-			s.wdLastRecover = text
-			s.wdMu.Unlock()
-			log.Printf("%s", text)
-			s.recordEvent(mode, "watchdog", text)
+	for _, sb := range s.sandboxSnapshot() {
+		for _, mode := range allModes {
+			g := sb.Rooms[mode]
+			if !g.mu.TryLock() {
+				continue // 锁被占用(可能正 tick),下轮再看
+			}
+			stalled := now.Sub(g.lastTickAt) > 10*time.Second
+			if stalled {
+				g.recoverRoomLocked()
+				g.lastTickAt = now
+			}
+			g.mu.Unlock()
+			if stalled {
+				text := fmt.Sprintf("看门狗: %s %s 房间 tick 停滞超过 10 秒,已重置房间世界状态", sb.Name, roomNames[mode])
+				s.wdMu.Lock()
+				s.wdRecoveries++
+				s.wdLastRecover = text
+				s.wdMu.Unlock()
+				log.Printf("%s", text)
+				s.recordEvent(mode, "watchdog", text)
+			}
 		}
 	}
+	// 空的非初始沙盒回收
+	s.sandboxMu.Lock()
+	s.recycleSandboxesLocked()
+	s.sandboxMu.Unlock()
 }
 
 // recoverRoomLocked 看门狗恢复:重置房间世界(敌人/物资/比分/波次/玩家状态)。须持有 g.mu。
 func (g *Game) recoverRoomLocked() {
 	g.resetRoomLocked()
+	g.resetFoodsLocked()
 	if g.mode == modeExtraction {
 		for _, e := range g.enemies {
 			e.X, e.Z = e.SpawnX, e.SpawnZ
@@ -1977,7 +2987,7 @@ type pressureStatus struct {
 }
 
 // pressureScore 纯函数综合分,各分项归一化加权(总权重 100):
-//   - 在线玩家 35 分:总人数 / maxTotalPlayers(64) 封顶
+//   - 在线玩家 35 分:总人数 / maxTotalPlayers(8 沙盒 x32=256) 封顶
 //   - tick 耗时 30 分:单房间 tick 平均 ms / 40ms 封顶(tick 间隔 100ms,
 //     单房间吃掉 40ms 已属重载)
 //   - goroutine 15 分:(数量-20 基线)/480 封顶(约 500 个满分)
@@ -2039,13 +3049,11 @@ func (s *Server) setPressureOverride(score *float64) {
 	s.pressureMu.Unlock()
 }
 
-// totalPlayers 全服在线人数(三房间求和)。
+// totalPlayers 全服在线人数(全部沙盒房间求和)。
 func (s *Server) totalPlayers() int {
 	n := 0
-	for _, g := range s.rooms {
-		g.mu.Lock()
-		n += len(g.players)
-		g.mu.Unlock()
+	for _, sb := range s.sandboxSnapshot() {
+		n += sb.playerCount()
 	}
 	return n
 }
@@ -2407,12 +3415,14 @@ func (s *Server) consumeCaptchaToken(tok, purpose string) bool {
 // ---------------------------------------------------------------------------
 
 var roomNames = map[string]string{
-	modeExtraction: "搜打撤",
-	modeTeam5v5:    "团队竞技 5V5",
-	modeSurvival:   "生存波次",
+	modeExtraction:   "搜打撤",
+	modeTeam5v5:      "团队竞技 5V5",
+	modeSurvival:     "生存波次",
+	modeBattleRoyale: "大逃杀",
 }
 
 type roomStatus struct {
+	Sandbox      string `json:"sandbox"`
 	Mode         string `json:"mode"`
 	Name         string `json:"name"`
 	Map          string `json:"map"`      // 房间实际地图 id
@@ -2445,6 +3455,7 @@ type watchdogStatus struct {
 type playerStatus struct {
 	ID        int    `json:"id"`
 	Name      string `json:"name"`
+	Sandbox   string `json:"sandbox"`
 	Room      string `json:"room"`
 	RoomName  string `json:"room_name"`
 	Team      string `json:"team,omitempty"`
@@ -2456,67 +3467,84 @@ type playerStatus struct {
 	Coins     int    `json:"coins"`
 }
 
+// sandboxStatus /api/status 的 sandboxes 字段(沙盒池概览)。
+type sandboxStatus struct {
+	ID       int     `json:"id"`
+	Name     string  `json:"name"`
+	Players  int     `json:"players"`
+	Rooms    int     `json:"rooms"`
+	Pressure float64 `json:"pressure"`
+}
+
 type statusResponse struct {
-	OK            bool           `json:"ok"`
-	Server        string         `json:"server"`
-	Version       string         `json:"version"`
-	Protocol      int            `json:"protocol"`
-	StartedAt     int64          `json:"started_at"`
-	UptimeSec     int64          `json:"uptime_sec"`
-	TotalPlayers  int            `json:"total_players"`
-	Pressure      pressureStatus `json:"pressure"`
-	Authenticated bool           `json:"authenticated"`
-	Rooms         []roomStatus   `json:"rooms"`
-	Watchdog      watchdogStatus `json:"watchdog"`
-	Players       []playerStatus `json:"players,omitempty"`
-	Events        []adminEvent   `json:"events,omitempty"`
+	OK            bool            `json:"ok"`
+	Server        string          `json:"server"`
+	Version       string          `json:"version"`
+	Protocol      int             `json:"protocol"`
+	StartedAt     int64           `json:"started_at"`
+	UptimeSec     int64           `json:"uptime_sec"`
+	TotalPlayers  int             `json:"total_players"`
+	Pressure      pressureStatus  `json:"pressure"`
+	Authenticated bool            `json:"authenticated"`
+	Sandboxes     []sandboxStatus `json:"sandboxes"`
+	Rooms         []roomStatus    `json:"rooms"`
+	Watchdog      watchdogStatus  `json:"watchdog"`
+	Players       []playerStatus  `json:"players,omitempty"`
+	Events        []adminEvent    `json:"events,omitempty"`
 }
 
 func (s *Server) buildStatus(full bool) statusResponse {
 	resp := statusResponse{
-		OK: true, Server: "真实火线", Version: "3.2.0",
+		OK: true, Server: "STEEL FRONTLINE", Version: "3.3.0",
 		Protocol: protocolVersion, StartedAt: s.startedAt.Unix(),
 		UptimeSec: int64(time.Since(s.startedAt).Seconds()), Authenticated: full,
 	}
-	for _, mode := range []string{modeExtraction, modeTeam5v5, modeSurvival} {
-		g := s.rooms[mode]
-		g.mu.Lock()
-		rs := roomStatus{
-			Mode: mode, Name: roomNames[mode], Map: g.mapID, MapName: g.def.name,
-			Players:      len(g.players),
-			EnemiesTotal: len(g.enemies), CratesTotal: len(g.crates),
-			ScoreBlue: g.scoreBlue, ScoreRed: g.scoreRed,
-			TargetScore: targetScore, Wave: g.wave, Tick: g.tick,
-			LastTickMs: time.Since(g.lastTickAt).Milliseconds(),
-		}
-		for _, e := range g.enemies {
-			if e.Alive {
-				rs.EnemiesAlive++
+	for _, sb := range s.sandboxSnapshot() {
+		resp.Sandboxes = append(resp.Sandboxes, sandboxStatus{
+			ID: sb.ID, Name: sb.Name, Players: sb.playerCount(),
+			Rooms: len(sb.Rooms), Pressure: sb.pressure(),
+		})
+		for _, mode := range allModes {
+			g := sb.Rooms[mode]
+			g.mu.Lock()
+			rs := roomStatus{
+				Sandbox: sb.Name,
+				Mode:    mode, Name: roomNames[mode], Map: g.mapID, MapName: g.def.name,
+				Players:      len(g.players),
+				EnemiesTotal: len(g.enemies), CratesTotal: len(g.crates),
+				ScoreBlue: g.scoreBlue, ScoreRed: g.scoreRed,
+				TargetScore: targetScore, Wave: g.wave, Tick: g.tick,
+				LastTickMs: time.Since(g.lastTickAt).Milliseconds(),
 			}
-		}
-		for _, c := range g.crates {
-			if c.Opened {
-				rs.CratesOpened++
+			for _, e := range g.enemies {
+				if e.Alive {
+					rs.EnemiesAlive++
+				}
 			}
-		}
-		resp.TotalPlayers += rs.Players
-		resp.Rooms = append(resp.Rooms, rs)
-		if full {
-			ids := make([]int, 0, len(g.players))
-			for id := range g.players {
-				ids = append(ids, id)
+			for _, c := range g.crates {
+				if c.Opened {
+					rs.CratesOpened++
+				}
 			}
-			sort.Ints(ids)
-			for _, id := range ids {
-				p := g.players[id]
-				resp.Players = append(resp.Players, playerStatus{
-					ID: p.ID, Name: p.Name, Room: mode, RoomName: roomNames[mode],
-					Team: p.Team, HP: p.HP, Alive: p.Alive, Extracted: p.Extracted,
-					Kills: p.Kills, Deaths: p.Deaths, Coins: p.Coins,
-				})
+			resp.TotalPlayers += rs.Players
+			resp.Rooms = append(resp.Rooms, rs)
+			if full {
+				ids := make([]int, 0, len(g.players))
+				for id := range g.players {
+					ids = append(ids, id)
+				}
+				sort.Ints(ids)
+				for _, id := range ids {
+					p := g.players[id]
+					resp.Players = append(resp.Players, playerStatus{
+						ID: p.ID, Name: p.Name, Sandbox: sb.Name, Room: mode, RoomName: roomNames[mode],
+						Team: p.Team, HP: p.HP, Alive: p.Alive, Extracted: p.Extracted,
+						Kills: p.Kills, Deaths: p.Deaths, Coins: p.Coins,
+					})
+				}
 			}
+			g.mu.Unlock()
 		}
-		g.mu.Unlock()
 	}
 	resp.Pressure = s.currentPressure(resp.TotalPlayers)
 	var mem runtime.MemStats
@@ -2653,7 +3681,7 @@ const adminHTML = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>真实火线 · 后端管理</title>
+<title>STEEL FRONTLINE · 后端管理</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 :root{--bg:#0d1117;--panel:#161c26;--panel2:#1c2432;--line:#2a3446;--text:#e8edf5;--muted:#8b98ad;--amber:#f5a623;--orange:#ff7a1a;--green:#2ecc71;--yellow:#f1c40f;--red:#e74c3c;--blue:#4da3ff}
@@ -2730,7 +3758,7 @@ footer{color:var(--muted);text-align:center;font-size:13px;margin-top:20px}
 <div class="wrap">
 <header>
   <div class="logo">火</div>
-  <h1>真实火线<small>后端管理 · REALISTIC FPS SERVER</small></h1>
+  <h1>STEEL FRONTLINE<small>钢铁前线 · 后端管理</small></h1>
   <div class="pills">
     <span class="pill"><span class="dot" id="onlineDot"></span><b id="onlineText">连接中…</b></span>
     <span class="pill">版本 <b id="ver">-</b></span>
@@ -2747,9 +3775,15 @@ footer{color:var(--muted);text-align:center;font-size:13px;margin-top:20px}
     <div class="pressure-sub" id="pressureSub">加载中…</div>
   </div>
   <div class="card">
-    <h2>🗺 地图说明<span class="tag">空房首人定图</span></h2>
-    <div class="pressure-sub" style="font-size:14px">工业仓储 / 港口码头 / 山地哨所三张地图。房间为空时由首个加入的玩家选图，房间有人时新玩家跟随房间现有地图（各房间卡片显示当前地图）。联机无密码，需通过滑块验证；压力评分达到 85 或人数达上限时新玩家会被提示稍后再试。</div>
+    <h2>🗺 地图与模式<span class="tag">空房首人定图</span></h2>
+    <div class="pressure-sub" style="font-size:14px">工业仓储 / 港口码头 / 山地哨所 / 城市街区 / 沙漠油田 / 雪原基地 / 丛林村落七张地图；搜打撤 / 团队竞技 / 生存波次 / 大逃杀四种模式。房间为空时由首个加入的玩家选图，房间有人时新玩家跟随房间现有地图。联机无密码，需通过滑块验证；压力评分达到 85 或人数达上限时新玩家会被提示稍后再试。</div>
   </div>
+</div>
+
+<div class="card" style="margin-bottom:14px">
+  <h2>📦 沙盒池<span class="tag" id="sandboxTag">单进程多沙盒</span></h2>
+  <div id="sandboxes"><div class="empty">加载中…</div></div>
+  <div class="note">每个沙盒是一组独立的四模式房间（单进程内多沙盒，非多台物理机）；初始 2 个常驻，单沙盒满 32 人自动扩容（上限 8 个），空的非初始沙盒自动回收。玩家按负载分配，同模式已有人的沙盒优先。</div>
 </div>
 
 <div class="grid" id="rooms"></div>
@@ -2792,7 +3826,7 @@ footer{color:var(--muted);text-align:center;font-size:13px;margin-top:20px}
   <div class="events" id="events"><div class="empty">登录后显示加入 / 击杀 / 撤离 / 看门狗恢复等事件</div></div>
 </div>
 
-<footer>每 2 秒自动刷新 · 《真实火线》联机服务端</footer>
+<footer>每 2 秒自动刷新 · STEEL FRONTLINE 联机服务端</footer>
 </div>
 <script>
 var token=sessionStorage.getItem('adminToken')||'';
@@ -2807,11 +3841,14 @@ function roomCard(r){
       +'<div class="stat"><div class="k">撤离点</div><div class="v">南侧 (0, 44)</div></div>';
   }else if(r.mode==='team5v5'){
     extra='<div style="grid-column:1/-1"><div class="score"><span class="blue">'+r.score_blue+'</span><span class="vs">蓝队 VS 红队 · 先到 '+r.target_score+' 分</span><span class="red">'+r.score_red+'</span></div></div>';
+  }else if(r.mode==='battleroyale'){
+    extra='<div class="stat"><div class="k">参战者存活</div><div class="v">'+(r.players+r.enemies_alive)+' / 12</div></div>'
+      +'<div class="stat"><div class="k">物资箱剩余</div><div class="v">'+(r.crates_total-r.crates_opened)+' / '+r.crates_total+'</div></div>';
   }else{
     extra='<div class="stat"><div class="k">当前波次</div><div class="v">第 '+r.wave+' 波</div></div>'
       +'<div class="stat"><div class="k">本波敌人</div><div class="v">'+r.enemies_alive+' 存活</div></div>';
   }
-  return '<div class="card"><h2>'+esc(r.name)+'<span class="tag">🗺 '+esc(r.map_name||r.map||'-')+'</span></h2>'
+  return '<div class="card"><h2>'+esc(r.sandbox||'')+' · '+esc(r.name)+'<span class="tag">🗺 '+esc(r.map_name||r.map||'-')+'</span></h2>'
     +'<div class="big">'+r.players+' <small>名玩家在线</small></div>'
     +'<div class="stats">'
     +'<div class="stat"><div class="k">敌人存活</div><div class="v">'+r.enemies_alive+' / '+r.enemies_total+'</div></div>'
@@ -2845,24 +3882,38 @@ function renderWatchdog(d){
   rows+='<div class="wd-row"><span class="lamp g"></span>进程资源<span class="sub">goroutine '+(wd.goroutines||0)+' · 内存 '+(wd.memory_mb||0)+' MB</span></div>';
   document.getElementById('watchdog').innerHTML=rows;
   document.getElementById('wdTag').textContent=wd.healthy?'全部正常':'异常';
-  document.getElementById('wdNote').textContent=wd.last_recovery?('最近恢复：'+wd.last_recovery):'每 5 秒检查三房间心跳，停滞超过 10 秒自动重置该房间；单个连接或房间 panic 不影响整个进程。';
+  document.getElementById('wdNote').textContent=wd.last_recovery?('最近恢复：'+wd.last_recovery):'每 5 秒检查全部沙盒房间心跳，停滞超过 10 秒自动重置该房间并回收空沙盒；单个连接或房间 panic 不影响整个进程。';
 }
 function renderPlayers(d){
   var el=document.getElementById('players');
   document.getElementById('playerTag').textContent=d.authenticated?((d.players||[]).length+' 人'):'需登录';
   if(!d.authenticated){el.innerHTML='<div class="empty">登录后显示在线玩家详情</div>';return}
   if(!d.players||!d.players.length){el.innerHTML='<div class="empty">当前没有玩家在线</div>';return}
-  var h='<table><tr><th>玩家</th><th>房间</th><th>血量</th><th>状态</th><th>击杀</th><th>死亡</th><th>金币</th></tr>';
+  var h='<table><tr><th>玩家</th><th>沙盒 · 房间</th><th>血量</th><th>状态</th><th>击杀</th><th>死亡</th><th>金币</th></tr>';
   d.players.forEach(function(p){
     var hp=Math.max(0,Math.min(100,p.hp));
     var st=p.extracted?'<span class="badge on">已撤离</span>':(p.alive?'<span class="badge on">存活</span>':'<span class="badge off">阵亡</span>');
-    h+='<tr><td><b>'+esc(p.name)+'</b>'+(p.team?' <span class="badge">蓝队</span>':'')+'</td><td>'+esc(p.room_name)+'</td>'
+    h+='<tr><td><b>'+esc(p.name)+'</b>'+(p.team?' <span class="badge">蓝队</span>':'')+'</td><td>'+esc(p.sandbox||'')+' · '+esc(p.room_name)+'</td>'
       +'<td><span class="hpbar"><i style="width:'+hp+'%;background:'+(hp>50?'var(--green)':hp>25?'var(--yellow)':'var(--red)')+'"></i></span>'+p.hp+'</td>'
       +'<td>'+st+'</td><td>'+p.kills+'</td><td>'+p.deaths+'</td><td>'+p.coins+'</td></tr>';
   });
   el.innerHTML=h+'</table>';
 }
-var roomNames={extraction:'搜打撤',team5v5:'团队竞技',survival:'生存波次','':'系统'};
+var roomNames={extraction:'搜打撤',team5v5:'团队竞技',survival:'生存波次',battleroyale:'大逃杀','':'系统'};
+function renderSandboxes(d){
+  var el=document.getElementById('sandboxes');
+  var list=d.sandboxes||[];
+  document.getElementById('sandboxTag').textContent=list.length+' 个沙盒 · 单进程多沙盒';
+  if(!list.length){el.innerHTML='<div class="empty">暂无沙盒数据</div>';return}
+  var h='<table><tr><th>沙盒</th><th>玩家</th><th>房间</th><th>压力</th></tr>';
+  list.forEach(function(sb){
+    var score=Math.max(0,Math.min(100,sb.pressure||0));
+    var hue=Math.round(120-score*1.2);
+    h+='<tr><td><b>'+esc(sb.name)+'</b></td><td>'+sb.players+' / 32</td><td>'+sb.rooms+'</td>'
+      +'<td><span style="color:hsl('+hue+',85%,55%);font-weight:800">'+score.toFixed(1)+'</span></td></tr>';
+  });
+  el.innerHTML=h+'</table>';
+}
 function renderEvents(d){
   var el=document.getElementById('events');
   if(!d.authenticated){el.innerHTML='<div class="empty">登录后显示加入 / 击杀 / 撤离 / 看门狗恢复等事件</div>';return}
@@ -2882,7 +3933,7 @@ function refresh(){
     document.getElementById('uptime').textContent=fmtUptime(d.uptime_sec);
     document.getElementById('total').textContent=d.total_players;
     document.getElementById('rooms').innerHTML=(d.rooms||[]).map(roomCard).join('');
-    renderPressure(d);renderWatchdog(d);renderPlayers(d);renderEvents(d);
+    renderPressure(d);renderSandboxes(d);renderWatchdog(d);renderPlayers(d);renderEvents(d);
     if(d.authenticated){document.getElementById('loginCard').style.display='none'}
     else if(token){token='';sessionStorage.removeItem('adminToken');document.getElementById('loginCard').style.display=''}
   }).catch(function(){
@@ -3396,17 +4447,23 @@ func (s *Server) partyStart(c *Conn, mode, mapID string) (string, string) {
 	if mapID != "" {
 		pt.Map = mapID
 	}
-	room := s.rooms[pt.Mode]
 	if pressure := s.currentPressure(s.totalPlayers()); pressure.Busy ||
-		room.playerCount()+len(pt.Members) > maxPlayers {
+		!s.canAllocate(pt.Mode, len(pt.Members)) {
 		s.partyMu.Unlock()
 		return "busy", "服务器繁忙，请稍后再试"
 	}
 	// 先解散队伍再入场,避免开局途中重复操作
 	members := append([]*partyMember(nil), pt.Members...)
-	code, reqMap := pt.Code, pt.Map
+	code, reqMap, partyMode := pt.Code, pt.Map, pt.Mode
 	delete(s.parties, code)
 	s.partyMu.Unlock()
+
+	// 全队同沙盒:按负载分配一个沙盒的 mode 房间(满员自动扩容)
+	sb, room := s.allocateRoom(partyMode, len(members))
+	if room == nil {
+		return "busy", "服务器繁忙，请稍后再试"
+	}
+	defer s.releaseReservation(sb, len(members))
 
 	for _, m := range members {
 		p := room.addPlayerParty(m.Name, m.conn, reqMap, code)
@@ -3420,8 +4477,10 @@ func (s *Server) partyStart(c *Conn, mode, mapID string) (string, string) {
 		welcome, _ := json.Marshal(welcomeMsg{
 			T: "welcome", ID: p.ID, Name: p.Name,
 			Spawn:   [3]float64{round2(p.X), eyeHeight, round2(p.Z)},
-			Mode:    pt.Mode,
+			Mode:    partyMode,
 			Map:     actualMap,
+			Sandbox: sb.Name,
+			Region:  serverRegion,
 			Tick:    room.tick,
 			Players: len(room.players),
 			Version: protocolVersion,
@@ -3431,7 +4490,8 @@ func (s *Server) partyStart(c *Conn, mode, mapID string) (string, string) {
 		room.mu.Unlock()
 		started, _ := json.Marshal(map[string]any{
 			"t": "party_started", "code": code,
-			"mode": pt.Mode, "map": actualMap,
+			"mode": partyMode, "map": actualMap,
+			"sandbox": sb.Name, "region": serverRegion,
 		})
 		// party_started 先于 welcome:客户端据此切对局场景,welcome 随后定出生点
 		for _, data := range [][]byte{started, welcome} {
@@ -3446,7 +4506,7 @@ func (s *Server) partyStart(c *Conn, mode, mapID string) (string, string) {
 			"player": p.ID, "name": p.Name,
 		}), p.ID)
 	}
-	s.recordEvent(pt.Mode, "party", "队伍 "+code+" 开局("+pt.Mode+")")
+	s.recordEvent(partyMode, "party", "队伍 "+code+" 开局("+partyMode+","+sb.Name+")")
 	return "", ""
 }
 
@@ -3457,8 +4517,8 @@ func (s *Server) partyStart(c *Conn, mode, mapID string) (string, string) {
 type clientMsg struct {
 	T            string          `json:"t"`
 	Name         string          `json:"name"`
-	Mode         string          `json:"mode"`          // join 模式:extraction|team5v5|survival
-	Map          string          `json:"map"`           // join 请求地图:warehouse|port|mountain(空=warehouse)
+	Mode         string          `json:"mode"`          // join 模式:extraction|team5v5|survival|battleroyale
+	Map          string          `json:"map"`           // join 请求地图:warehouse|port|mountain|city|desert|snow|jungle(空=warehouse)
 	CaptchaToken string          `json:"captcha_token"` // join 滑块验证码 token(purpose=join,一次性)
 	Version      int             `json:"version"`       // join 协议版本(v3)
 	Code         string          `json:"code"`          // party_join 队伍码
@@ -3477,8 +4537,11 @@ type clientMsg struct {
 	DY           float64         `json:"dy"`
 	DZ           float64         `json:"dz"`
 	Dmg          float64         `json:"dmg"`
-	ID           *int            `json:"id"` // loot 的物资箱 id(指针区分缺省与 0)
-	TS           json.RawMessage `json:"ts"` // ping 时间戳,原样回 pong
+	ID           *int            `json:"id"`      // loot 的物资箱 id(指针区分缺省与 0)
+	FoodID       *int            `json:"food_id"` // eat 的食物 id
+	Sprint       *bool           `json:"sprint"`  // state 冲刺标记(缺省按速度推断)
+	Jump         *bool           `json:"jump"`    // state 跳跃标记(缺省按 y 抬升推断)
+	TS           json.RawMessage `json:"ts"`      // ping 时间戳,原样回 pong
 }
 
 type welcomeMsg struct {
@@ -3487,11 +4550,13 @@ type welcomeMsg struct {
 	Name    string     `json:"name"`
 	Spawn   [3]float64 `json:"spawn"`
 	Mode    string     `json:"mode"`
-	Map     string     `json:"map"` // 房间实际地图(有人时可能与请求不同,客户端据此建场景)
+	Map     string     `json:"map"`     // 房间实际地图(有人时可能与请求不同,客户端据此建场景)
+	Sandbox string     `json:"sandbox"` // 分配到的沙盒名,如"沙盒-1"
+	Region  string     `json:"region"`  // 部署区域"新加坡"
 	Tick    int64      `json:"tick"`
 	Players int        `json:"players"` // 当前房间玩家数(含自己)
 	Version int        `json:"version"`
-	Team    string     `json:"team,omitempty"` // team5v5: "blue"
+	Team    string     `json:"team,omitempty"`  // team5v5: "blue"
 	Party   string     `json:"party,omitempty"` // 组队开局的队伍码
 }
 
@@ -3586,10 +4651,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				sendError("bad_map", "未知地图")
 				return
 			}
-			room = s.rooms[mode]
 			// 繁忙先判(不消费验证码 token,客户端稍后可重试同一 token…
 			// 但 token 5 分钟过期,重试间隔长时需重新验证)
-			if pressure := s.currentPressure(s.totalPlayers()); pressure.Busy || room.playerCount() >= maxPlayers {
+			if pressure := s.currentPressure(s.totalPlayers()); pressure.Busy || !s.canAllocate(mode, 1) {
 				log.Printf("服务器繁忙,拒绝加入 (%s, mode=%s, pressure=%.1f)", r.RemoteAddr, mode, pressure.Score)
 				sendError("busy", "服务器繁忙，请稍后再试")
 				return
@@ -3600,7 +4664,16 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			c.setCaptchaOK()
+			// 按负载分配沙盒(同模式已有人的优先,其余最闲,满员扩容)
+			sb, allocated := s.allocateRoom(mode, 1)
+			if allocated == nil {
+				log.Printf("无可用沙盒,拒绝连接 (%s, mode=%s)", r.RemoteAddr, mode)
+				sendError("busy", "服务器繁忙，请稍后再试")
+				return
+			}
+			room = allocated
 			p := room.addPlayerMap(cleanName(msg.Name), c, reqMap)
+			s.releaseReservation(sb, 1)
 			if p == nil { // 竞态下房间刚满
 				log.Printf("房间满员,拒绝连接 (%s, mode=%s)", r.RemoteAddr, mode)
 				sendError("busy", "服务器繁忙，请稍后再试")
@@ -3613,6 +4686,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				Spawn:   [3]float64{round2(p.X), eyeHeight, round2(p.Z)},
 				Mode:    mode,
 				Map:     room.mapID,
+				Sandbox: sb.Name,
+				Region:  serverRegion,
 				Tick:    room.tick,
 				Players: len(room.players),
 				Version: protocolVersion,
@@ -3767,6 +4842,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		case "loot":
 			if joined && msg.ID != nil {
 				room.handleLoot(c.playerID, *msg.ID)
+			}
+		case "eat":
+			if joined && msg.FoodID != nil {
+				room.handleEat(c.playerID, *msg.FoodID)
 			}
 		case "extract":
 			if joined {
@@ -4101,7 +5180,7 @@ func main() {
 		MaxHeaderBytes:    16 << 10,
 		// 不设 WriteTimeout:35MB wasm 慢网下载不能被掐断;慢连接由并发上限兜底
 	}
-	log.Printf("《真实火线》服务端 v3.2.0 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,联机无密码+滑块验证,繁忙阈值 %.0f)", port, protocolVersion, srv.busyThreshold)
+	log.Printf("STEEL FRONTLINE 服务端 v3.3.0 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,联机无密码+滑块验证,沙盒 %d/%d,繁忙阈值 %.0f)", port, protocolVersion, len(srv.sandboxSnapshot()), maxSandboxes, srv.busyThreshold)
 	log.Printf("房间:%s / %s(5v5 先到 %d 分) / %s(波次进攻);地图 warehouse/port/mountain 空房首人定图,snapshot 10Hz;web/ 存在时托管网页版",
 		modeExtraction, modeTeam5v5, targetScore, modeSurvival)
 	log.Fatal(httpServer.ListenAndServe())

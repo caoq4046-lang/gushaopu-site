@@ -1,4 +1,4 @@
-// STEEL FRONTLINE(钢铁前线)联机服务端 v3.3.0:单文件、只用 Go 标准库。
+// STEEL FRONTLINE(钢铁前线)联机服务端 v3.3.1:单文件、只用 Go 标准库。
 //
 // 部署目标:Altare(Go 1.25,go run 启动),监听 0.0.0.0:$PORT(缺省 26100)。
 // 协议 v3:WebSocket(RFC 6455 手写实现,见文件后半部分)+ JSON 文本帧。
@@ -3305,6 +3305,7 @@ func (s *Server) newCaptchaChallenge(purpose string) (map[string]any, error) {
 	s.captchaMu.Unlock()
 
 	resp := map[string]any{
+		"ok":            true,
 		"id":            id,
 		"bg_png_b64":    base64.StdEncoding.EncodeToString(bgPNG),
 		"piece_png_b64": base64.StdEncoding.EncodeToString(piecePNG),
@@ -3495,7 +3496,7 @@ type statusResponse struct {
 
 func (s *Server) buildStatus(full bool) statusResponse {
 	resp := statusResponse{
-		OK: true, Server: "STEEL FRONTLINE", Version: "3.3.0",
+		OK: true, Server: "STEEL FRONTLINE", Version: "3.3.1",
 		Protocol: protocolVersion, StartedAt: s.startedAt.Unix(),
 		UptimeSec: int64(time.Since(s.startedAt).Seconds()), Authenticated: full,
 	}
@@ -5180,7 +5181,7 @@ func main() {
 		MaxHeaderBytes:    16 << 10,
 		// 不设 WriteTimeout:35MB wasm 慢网下载不能被掐断;慢连接由并发上限兜底
 	}
-	log.Printf("STEEL FRONTLINE 服务端 v3.3.0 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,联机无密码+滑块验证,沙盒 %d/%d,繁忙阈值 %.0f)", port, protocolVersion, len(srv.sandboxSnapshot()), maxSandboxes, srv.busyThreshold)
+	log.Printf("STEEL FRONTLINE 服务端 v3.3.1 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,联机无密码+滑块验证,沙盒 %d/%d,繁忙阈值 %.0f)", port, protocolVersion, len(srv.sandboxSnapshot()), maxSandboxes, srv.busyThreshold)
 	log.Printf("房间:%s / %s(5v5 先到 %d 分) / %s(波次进攻);地图 warehouse/port/mountain 空房首人定图,snapshot 10Hz;web/ 存在时托管网页版",
 		modeExtraction, modeTeam5v5, targetScore, modeSurvival)
 	log.Fatal(httpServer.ListenAndServe())

@@ -1,9 +1,9 @@
-// 《真实火线》联机服务端 v3.0.0:单文件、只用 Go 标准库。
+// 《真实火线》联机服务端 v3.1.0:单文件、只用 Go 标准库。
 //
 // 部署目标:Altare(Go 1.25,go run 启动),监听 0.0.0.0:$PORT(缺省 26100)。
 // 协议 v3:WebSocket(RFC 6455 手写实现,见文件后半部分)+ JSON 文本帧。
-// join 不再需要进服密码(password 字段忽略,兼容旧客户端),但必须带滑块
-// 验证码 token(captcha_token,purpose=join,见 /api/captcha);可带 map
+// 联机无密码(join 消息不含 password 字段),但必须带滑块验证
+// token(captcha_token,purpose=join,见 /api/captcha);可带 map
 // 选图(warehouse/port/mountain):空房间由首个加入者定图,有人时跟随房间
 // 现有地图,welcome 回包带实际 map。三个模式(extraction 搜打撤 /
 // team5v5 团队竞技 / survival 生存波次)各是一个独立房间/世界,互不干扰。
@@ -94,7 +94,7 @@ const (
 
 // adminPasswordHash 管理员密码的 SHA-256 哈希(十六进制小写),明文不入代码、
 // 不入日志。环境变量 ADMIN_PASSWORD_HASH 可覆盖(测试注入临时哈希用)。
-// v3 起进服不再需要密码,此哈希仅用于 /api/admin/login。
+// 联机无密码,此哈希仅用于 /api/admin/login。
 const adminPasswordHash = "f211bdadf5971810db35cf8219cb82c41e3061785c77bbd7db382896b2cee8a7"
 
 // checkAdminPassword 校验管理员密码:SHA-256(password) 十六进制小写与期望哈希比对。
@@ -2231,7 +2231,7 @@ type statusResponse struct {
 
 func (s *Server) buildStatus(full bool) statusResponse {
 	resp := statusResponse{
-		OK: true, Server: "真实火线", Version: "3.0.0",
+		OK: true, Server: "真实火线", Version: "3.1.0",
 		Protocol: protocolVersion, StartedAt: s.startedAt.Unix(),
 		UptimeSec: int64(time.Since(s.startedAt).Seconds()), Authenticated: full,
 	}
@@ -2495,7 +2495,7 @@ footer{color:var(--muted);text-align:center;font-size:13px;margin-top:20px}
   </div>
   <div class="card">
     <h2>🗺 地图说明<span class="tag">空房首人定图</span></h2>
-    <div class="pressure-sub" style="font-size:14px">工业仓储 / 港口码头 / 山地哨所三张地图。房间为空时由首个加入的玩家选图，房间有人时新玩家跟随房间现有地图（各房间卡片显示当前地图）。进服免密码，需通过滑块验证码；压力评分达到 85 或人数达上限时新玩家会被提示稍后再试。</div>
+    <div class="pressure-sub" style="font-size:14px">工业仓储 / 港口码头 / 山地哨所三张地图。房间为空时由首个加入的玩家选图，房间有人时新玩家跟随房间现有地图（各房间卡片显示当前地图）。联机无密码，需通过滑块验证；压力评分达到 85 或人数达上限时新玩家会被提示稍后再试。</div>
   </div>
 </div>
 
@@ -2776,7 +2776,6 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 type clientMsg struct {
 	T            string          `json:"t"`
 	Name         string          `json:"name"`
-	Password     string          `json:"password"`      // v3 起忽略(兼容旧客户端,不校验不落日志)
 	Mode         string          `json:"mode"`          // join 模式:extraction|team5v5|survival
 	Map          string          `json:"map"`           // join 请求地图:warehouse|port|mountain(空=warehouse)
 	CaptchaToken string          `json:"captcha_token"` // join 滑块验证码 token(purpose=join,一次性)
@@ -2857,8 +2856,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			if joined {
 				continue
 			}
-			// v3:进服去密码(password 字段忽略);必须带 purpose=join 的
-			// 滑块验证码 token;压力达阈值/人数达上限回 busy。
+			// 联机无密码;必须带 purpose=join 的滑块验证 token;压力达阈值/人数达上限回 busy。
 			mode, ok := normalizeMode(msg.Mode)
 			if !ok {
 				log.Printf("未知模式 %q,拒绝加入 (%s)", msg.Mode, r.RemoteAddr)
@@ -2881,7 +2879,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 			if !s.consumeCaptchaToken(msg.CaptchaToken, captchaPurposeJoin) {
 				log.Printf("验证码无效,拒绝加入 (%s)", r.RemoteAddr)
-				sendError("bad_captcha", "验证码无效或已过期，请重新验证")
+				sendError("bad_captcha", "滑块验证无效或已过期，请重新验证")
 				return
 			}
 			p := room.addPlayerMap(cleanName(msg.Name), c, reqMap)
@@ -3208,7 +3206,7 @@ func main() {
 		Handler:           srv.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	log.Printf("《真实火线》服务端 v3.0.0 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,进服免密码+滑块验证码,繁忙阈值 %.0f)", port, protocolVersion, srv.busyThreshold)
+	log.Printf("《真实火线》服务端 v3.1.0 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,联机无密码+滑块验证,繁忙阈值 %.0f)", port, protocolVersion, srv.busyThreshold)
 	log.Printf("房间:%s / %s(5v5 先到 %d 分) / %s(波次进攻);地图 warehouse/port/mountain 空房首人定图,snapshot 10Hz;web/ 存在时托管网页版",
 		modeExtraction, modeTeam5v5, targetScore, modeSurvival)
 	log.Fatal(httpServer.ListenAndServe())

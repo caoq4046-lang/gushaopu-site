@@ -665,6 +665,10 @@ func randomSpawn(m *mapDef) (float64, float64) {
 
 func cleanName(s string) string {
 	s = strings.Map(func(r rune) rune {
+		switch r {
+		case '<', '>', '&', '"', '\'', '`', '\\':
+			return -1
+		}
 		if r < 0x20 || r == 0x7f {
 			return -1
 		}
@@ -1486,6 +1490,13 @@ type Server struct {
 	challenges map[string]*captchaChallenge
 	capTokens  map[string]*captchaToken
 
+	// 安全防护:按 IP 令牌桶限流 + 并发连接上限 + 后台登录失败锁定
+	secMu      sync.Mutex
+	buckets    map[string]*tokenBucket // key: 类别|IP
+	connByIP   map[string]int
+	connTotal  int
+	loginFails map[string]*loginFailState
+
 	// 内层看门狗:tick 停滞检测 + panic 恢复计数
 	wdMu          sync.Mutex
 	wdChecks      int64
@@ -1517,6 +1528,9 @@ func newServer() *Server {
 		busyThreshold: defaultBusyThreshold,
 		challenges:    make(map[string]*captchaChallenge),
 		capTokens:     make(map[string]*captchaToken),
+		buckets:       make(map[string]*tokenBucket),
+		connByIP:      make(map[string]int),
+		loginFails:    make(map[string]*loginFailState),
 	}
 	if v := strings.TrimSpace(os.Getenv("PRESSURE_BUSY_THRESHOLD")); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 100 {
@@ -1683,6 +1697,200 @@ func (s *Server) stop() {
 	s.once.Do(func() { close(s.done) })
 }
 
+// ---------------------------------------------------------------------------
+// 安全防护:CC 限流 / 连接上限 / 后台防爆破 / 安全响应头
+// 应用层防护目标是被刷不崩;流量型 DDoS 靠 Altare/Cloudflare 上游清洗。
+// 本服务无 SQL/数据库(纯内存),无 SQL 注入面;无命令执行;静态文件防穿越。
+// ---------------------------------------------------------------------------
+
+const (
+	// 全局/单 IP 并发连接上限(HTTP+WS;WS 连接在 handler 内持有计数)
+	maxConcurrentConns   = 512
+	maxConcurrentConnsIP = 64
+	adminLoginMaxFails   = 5
+	adminLoginLockout    = 15 * time.Minute
+	wsJoinTimeout        = 30 * time.Second // 未 join 连接超时踢掉
+	wsMsgRatePerSec      = 60.0             // 单连接消息令牌桶补充速率(正常约 10-20/s)
+	wsMsgBurst           = 120.0
+	wsMaxRateViolations  = 300 // 超频累计过多断开
+	wsMaxInvalidMsgs     = 50  // 异常消息累计过多断开
+	securityCSP          = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+)
+
+// tokenBucket 按 IP 令牌桶。
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+// loginFailState 后台登录失败计数与锁定截止。
+type loginFailState struct {
+	fails     int
+	lockUntil time.Time
+	last      time.Time
+}
+
+// clientIP 取客户端 IP:Altare HTTPS 域名在反向代理后,优先
+// CF-Connecting-IP / X-Forwarded-For 首项(须为合法 IP),否则 RemoteAddr。
+// 直连时伪造 XFF 只能绕过单 IP 配额,全局连接上限与压力 busy 仍兜底。
+func clientIP(r *http.Request) string {
+	for _, h := range []string{"CF-Connecting-IP", "X-Forwarded-For"} {
+		v := r.Header.Get(h)
+		if v == "" {
+			continue
+		}
+		first := strings.TrimSpace(strings.Split(v, ",")[0])
+		if net.ParseIP(first) != nil {
+			return first
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// allowRate 令牌桶限流:key 类别下该 IP 是否放行。
+func (s *Server) allowRate(class, ip string, burst, perSec float64) bool {
+	now := time.Now()
+	s.secMu.Lock()
+	defer s.secMu.Unlock()
+	if s.buckets == nil {
+		s.buckets = make(map[string]*tokenBucket)
+	}
+	if len(s.buckets) > 20000 { // 防桶表被海量伪造 IP 撑爆:清闲置桶
+		for k, b := range s.buckets {
+			if now.Sub(b.last) > 10*time.Minute {
+				delete(s.buckets, k)
+			}
+		}
+	}
+	key := class + "|" + ip
+	b, ok := s.buckets[key]
+	if !ok {
+		b = &tokenBucket{tokens: burst, last: now}
+		s.buckets[key] = b
+	}
+	b.tokens = math.Min(burst, b.tokens+now.Sub(b.last).Seconds()*perSec)
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// acquireConn 并发连接计数;超限返回 false。releaseConn 释放。
+func (s *Server) acquireConn(ip string) bool {
+	s.secMu.Lock()
+	defer s.secMu.Unlock()
+	if s.connByIP == nil {
+		s.connByIP = make(map[string]int)
+	}
+	if s.connTotal >= maxConcurrentConns || s.connByIP[ip] >= maxConcurrentConnsIP {
+		return false
+	}
+	s.connTotal++
+	s.connByIP[ip]++
+	return true
+}
+
+func (s *Server) releaseConn(ip string) {
+	s.secMu.Lock()
+	defer s.secMu.Unlock()
+	if s.connTotal > 0 {
+		s.connTotal--
+	}
+	if s.connByIP[ip] <= 1 {
+		delete(s.connByIP, ip)
+	} else {
+		s.connByIP[ip]--
+	}
+}
+
+// adminLoginLocked 后台登录是否被锁定,返回剩余秒数。
+func (s *Server) adminLoginLocked(ip string) (bool, int) {
+	s.secMu.Lock()
+	defer s.secMu.Unlock()
+	st, ok := s.loginFails[ip]
+	if !ok || time.Now().After(st.lockUntil) {
+		return false, 0
+	}
+	return true, int(time.Until(st.lockUntil).Seconds()) + 1
+}
+
+// noteAdminLoginFail 记一次密码失败,达上限锁定;返回是否刚触发锁定。
+func (s *Server) noteAdminLoginFail(ip string) bool {
+	s.secMu.Lock()
+	defer s.secMu.Unlock()
+	if s.loginFails == nil {
+		s.loginFails = make(map[string]*loginFailState)
+	}
+	if len(s.loginFails) > 20000 {
+		now := time.Now()
+		for k, st := range s.loginFails {
+			if now.Sub(st.last) > time.Hour && now.After(st.lockUntil) {
+				delete(s.loginFails, k)
+			}
+		}
+	}
+	st, ok := s.loginFails[ip]
+	if !ok {
+		st = &loginFailState{}
+		s.loginFails[ip] = st
+	}
+	st.fails++
+	st.last = time.Now()
+	if st.fails >= adminLoginMaxFails {
+		st.lockUntil = time.Now().Add(adminLoginLockout)
+		st.fails = 0
+		return true
+	}
+	return false
+}
+
+func (s *Server) clearAdminLoginFails(ip string) {
+	s.secMu.Lock()
+	defer s.secMu.Unlock()
+	delete(s.loginFails, ip)
+}
+
+// securityMiddleware 安全响应头 + 按 IP 限流 + 并发连接上限。
+// 配额留足余量:网页加载几十请求、后台 2 秒一刷、WS 升级均远低于限额。
+func (s *Server) securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy", securityCSP)
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		ip := clientIP(r)
+		// 分类限流:验证码(图片渲染贵)与后台登录更严,其余宽松
+		class, burst, perSec := "http", 240.0, 40.0
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/captcha"):
+			class, burst, perSec = "captcha", 30, 0.5
+		case r.URL.Path == "/api/admin/login":
+			class, burst, perSec = "adminlogin", 10, 0.1
+		}
+		if !s.allowRate(class, ip, burst, perSec) {
+			h.Set("Retry-After", "5")
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "请求过于频繁,请稍后再试"})
+			return
+		}
+		if !s.acquireConn(ip) {
+			h.Set("Retry-After", "5")
+			s.recordEvent("", "security", "并发连接达上限,拒绝新连接")
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "服务器繁忙，请稍后再试"})
+			return
+		}
+		defer s.releaseConn(ip)
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -1717,7 +1925,7 @@ func (s *Server) handler() http.Handler {
 		}
 		s.serveAdmin(w, r) // 无网页版时根路径就是后端管理 UI
 	})
-	return mux
+	return s.securityMiddleware(mux)
 }
 
 // ---------------------------------------------------------------------------
@@ -2356,6 +2564,12 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
+	ip := clientIP(r)
+	if locked, remain := s.adminLoginLocked(ip); locked {
+		w.Header().Set("Retry-After", strconv.Itoa(remain))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "登录失败次数过多,已锁定,请稍后再试"})
+		return
+	}
 	var body struct {
 		Password     string `json:"password"`
 		CaptchaToken string `json:"captcha_token"`
@@ -2369,9 +2583,13 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !checkAdminPassword(body.Password) {
+		if s.noteAdminLoginFail(ip) {
+			s.recordEvent("", "security", "后台登录连续失败,已锁定 15 分钟")
+		}
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "密码错误"})
 		return
 	}
+	s.clearAdminLoginFails(ip)
 	raw := make([]byte, 32)
 	if _, err := cryptorand.Read(raw); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "internal error"})
@@ -2965,6 +3183,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	go c.writePump()
 
 	joined := false
+	joinDeadline := time.Now().Add(wsJoinTimeout)
+	msgTokens := wsMsgBurst
+	lastMsgAt := time.Now()
+	rateViolations, invalidMsgs := 0, 0
 	var room *Game // join 成功后所在的模式房间
 	defer func() {
 		if joined && room != nil {
@@ -2984,11 +3206,35 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
+		// 单连接消息限频:正常 state 10Hz+射击远低于 60/s;超频丢弃,累计过多断开
+		now := time.Now()
+		msgTokens = math.Min(wsMsgBurst, msgTokens+now.Sub(lastMsgAt).Seconds()*wsMsgRatePerSec)
+		lastMsgAt = now
+		if msgTokens < 1 {
+			rateViolations++
+			if rateViolations > wsMaxRateViolations {
+				s.recordEvent("", "security", "连接消息超频,已断开")
+				return
+			}
+			continue
+		}
+		msgTokens--
+		if !joined && now.After(joinDeadline) {
+			return // 未 join 超时踢掉
+		}
 		if opcode != opText {
+			invalidMsgs++
+			if invalidMsgs > wsMaxInvalidMsgs {
+				return
+			}
 			continue // 二进制帧忽略
 		}
 		var msg clientMsg
 		if err := json.Unmarshal(raw, &msg); err != nil {
+			invalidMsgs++
+			if invalidMsgs > wsMaxInvalidMsgs {
+				return
+			}
 			continue
 		}
 		switch msg.T {
@@ -3079,6 +3325,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		case "extract":
 			if joined {
 				room.handleExtract(c.playerID)
+			}
+		default:
+			invalidMsgs++
+			if invalidMsgs > wsMaxInvalidMsgs {
+				return
 			}
 		}
 	}
@@ -3345,6 +3596,10 @@ func main() {
 		Addr:              fmt.Sprintf("0.0.0.0:%d", port),
 		Handler:           srv.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+		// 不设 WriteTimeout:35MB wasm 慢网下载不能被掐断;慢连接由并发上限兜底
 	}
 	log.Printf("《真实火线》服务端 v3.1.0 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,联机无密码+滑块验证,繁忙阈值 %.0f)", port, protocolVersion, srv.busyThreshold)
 	log.Printf("房间:%s / %s(5v5 先到 %d 分) / %s(波次进攻);地图 warehouse/port/mountain 空房首人定图,snapshot 10Hz;web/ 存在时托管网页版",

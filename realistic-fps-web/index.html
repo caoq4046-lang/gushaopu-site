@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 	<head>
 		<meta charset="utf-8">
 		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
@@ -97,7 +97,7 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":2027584,"index.wasm":35376909},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":2030272,"index.wasm":35376909},"focusCanvas":true,"gdextensionLibs":[]};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -198,6 +198,50 @@ const engine = new Engine(GODOT_CONFIG);
 		}, displayFailureNotice);
 	}
 }());
+		</script>
+	
+		<!-- v3.2.1 横屏门禁：触屏竖屏时盖住游戏，横屏自动消失 -->
+		<div id="rotate-prompt" style="display:none;position:fixed;inset:0;z-index:9999;background:#0d0f12;color:#f0f2f5;flex-direction:column;align-items:center;justify-content:center;gap:28px;text-align:center;font-family:'Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif;padding:24px;box-sizing:border-box;">
+			<div id="rotate-phone" style="width:86px;height:154px;border:5px solid #faa626;border-radius:16px;position:relative;animation:rotate-hint 2.4s ease-in-out infinite;">
+				<div style="position:absolute;left:50%;bottom:10px;transform:translateX(-50%);width:28px;height:5px;border-radius:3px;background:#faa626;"></div>
+			</div>
+			<div style="font-size:40px;font-weight:700;letter-spacing:2px;">请横屏游玩</div>
+			<div style="font-size:17px;color:#9ea7b0;line-height:1.6;">《真实火线》是横屏射击游戏<br>请将手机横过来</div>
+			<button id="rotate-fullscreen" style="font-size:22px;font-weight:700;color:#14100a;background:#faa626;border:0;border-radius:14px;padding:18px 52px;cursor:pointer;">全屏横屏</button>
+			<style>
+				@keyframes rotate-hint {
+					0%, 18% { transform: rotate(0deg); }
+					45%, 68% { transform: rotate(-90deg); }
+					92%, 100% { transform: rotate(0deg); }
+				}
+			</style>
+		</div>
+		<script>
+		(function () {
+			var promptEl = document.getElementById('rotate-prompt');
+			function isTouch() {
+				return window.matchMedia('(pointer: coarse)').matches
+					|| 'ontouchstart' in window;
+			}
+			function update() {
+				var portrait = window.innerHeight > window.innerWidth;
+				promptEl.style.display = (isTouch() && portrait) ? 'flex' : 'none';
+			}
+			window.addEventListener('resize', update);
+			window.addEventListener('orientationchange', function () {
+				setTimeout(update, 120);
+			});
+			update();
+			document.getElementById('rotate-fullscreen').addEventListener('click', async function () {
+				try {
+					await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+				} catch (e) {
+					try { await document.documentElement.requestFullscreen(); } catch (e2) {}
+				}
+				try { await screen.orientation.lock('landscape'); } catch (e) {}
+				setTimeout(update, 200);
+			});
+		}());
 		</script>
 	</body>
 </html>

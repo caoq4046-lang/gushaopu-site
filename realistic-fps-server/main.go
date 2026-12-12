@@ -1464,6 +1464,12 @@ type Server struct {
 	done      chan struct{}
 	once      sync.Once
 
+	// 网页版静态资源内容版本缓存:版本由文件内容哈希决定(见 webAssetVersion),
+	// sig 是文件 size+modtime 签名,签名不变时不重复哈希 35MB 的 wasm。
+	webVerMu  sync.Mutex
+	webVerSig string
+	webVer    string
+
 	// 管理页:事件日志环形缓冲(最近 100 条)+ 登录 token(内存,2 小时过期)
 	adminMu     sync.Mutex
 	eventLog    []adminEvent
@@ -2711,9 +2717,113 @@ var webMIME = map[string]string{
 	".wav":  "audio/wav",
 }
 
+// webAssetVersion 网页版静态资源的内容版本(12 位十六进制)。
+// 版本由 webDir 顶层非 html 文件的内容哈希决定:文件内容不变时版本不变,
+// 服务器重启/重新部署(文件 modtime 变化)不会让浏览器重下 35MB 的 wasm;
+// 任一资源内容变化时版本必变,index.html 改写出的带版本 URL 随之变化,
+// 浏览器自然下载新版,不会拿到旧缓存。结果按文件 size+modtime 签名缓存,
+// 签名不变时不重复哈希。无资源文件时返回空串。
+func (s *Server) webAssetVersion(webAbs string) string {
+	entries, err := os.ReadDir(webAbs)
+	if err != nil {
+		return ""
+	}
+	names := make([]string, 0, len(entries))
+	stats := make(map[string]os.FileInfo, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || strings.HasSuffix(strings.ToLower(e.Name()), ".html") {
+			continue
+		}
+		st, err := e.Info()
+		if err != nil {
+			continue
+		}
+		names = append(names, e.Name())
+		stats[e.Name()] = st
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	var sig strings.Builder
+	for _, name := range names {
+		st := stats[name]
+		fmt.Fprintf(&sig, "%s:%d:%d;", name, st.Size(), st.ModTime().UnixNano())
+	}
+	s.webVerMu.Lock()
+	defer s.webVerMu.Unlock()
+	if s.webVer != "" && s.webVerSig == sig.String() {
+		return s.webVer
+	}
+	h := sha256.New()
+	for _, name := range names {
+		f, err := os.Open(filepath.Join(webAbs, name))
+		if err != nil {
+			return ""
+		}
+		_, _ = io.WriteString(h, name+"\x00")
+		_, err = io.Copy(h, f)
+		f.Close()
+		if err != nil {
+			return ""
+		}
+	}
+	s.webVer = hex.EncodeToString(h.Sum(nil))[:12]
+	s.webVerSig = sig.String()
+	return s.webVer
+}
+
+// isWebVersionSegment 判断文件名中间段是否为 12 位十六进制版本段。
+func isWebVersionSegment(seg string) bool {
+	if len(seg) != 12 {
+		return false
+	}
+	for _, c := range seg {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// splitVersionedWebName 把 index.<版本>.wasm / index.<版本>.audio.worklet.js
+// 这类带版本文件名拆成原文件名与版本段;不匹配时 ok=false。
+func splitVersionedWebName(base string) (orig, ver string, ok bool) {
+	parts := strings.Split(base, ".")
+	if len(parts) < 3 || !isWebVersionSegment(parts[1]) {
+		return "", "", false
+	}
+	return parts[0] + "." + strings.Join(parts[2:], "."), parts[1], true
+}
+
+// rewriteIndexHTML 把 Godot 导出的 index.html 里的资源引用改写为带内容
+// 版本的文件名:index.js -> index.<版本>.js,executable "index" ->
+// "index.<版本>",引擎据此加载 index.<版本>.wasm / .pck /
+// .audio.worklet.js,fileSizes 的键同步改写。版本为空或已改写时原样返回。
+func rewriteIndexHTML(html []byte, ver string) []byte {
+	if ver == "" || bytes.Contains(html, []byte("index."+ver+".")) {
+		return html
+	}
+	// 先改带扩展名的引用(index. -> index.<版本>.),再改 executable;
+	// 顺序反了会把 executable 里的 index.<版本> 再改一遍。
+	out := bytes.ReplaceAll(html, []byte("index."), []byte("index."+ver+"."))
+	out = bytes.ReplaceAll(out, []byte(`"executable":"index"`),
+		[]byte(`"executable":"index.`+ver+`"`))
+	return out
+}
+
 // serveWeb webDir 存在且含 index.html 时托管静态文件,返回 true 表示已处理
 // (含 404/拒绝)。无 web/ 时返回 false,根路径走状态页。防目录穿越:
 // 清洗路径后校验目标仍在 webDir 内,含 .. 段的请求直接拒绝。
+//
+// 缓存策略(二次打开不重下大文件):
+//   - index.html:no-cache + ETag,每次打开只发条件请求,未变回 304;
+//     正文里的资源引用被改写为带内容版本的文件名。
+//   - 带当前版本段的资源(index.<版本>.wasm 等):内容与 URL 一一对应,
+//     public, max-age=31536000, immutable,浏览器一年内直接用本地缓存,
+//     不发请求;发新版时版本段变化,自动下载新文件。
+//   - 无版本段的直链资源与旧版本段资源:no-cache + ETag 条件请求,
+//     未变回 304,不重下正文,也不会把旧内容钉死在缓存里。
 func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 	indexPath := filepath.Join(s.webDir, "index.html")
 	if st, err := os.Stat(indexPath); err != nil || st.IsDir() {
@@ -2741,6 +2851,16 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return true
 	}
+	// 带版本段的资源名映射回真实文件;真实文件优先(同名文件存在时不映射)。
+	reqVer := ""
+	if st, err := os.Stat(target); err != nil || st.IsDir() {
+		if orig, ver, ok := splitVersionedWebName(filepath.Base(target)); ok {
+			mapped := filepath.Join(filepath.Dir(target), orig)
+			if mst, merr := os.Stat(mapped); merr == nil && !mst.IsDir() {
+				target, reqVer = mapped, ver
+			}
+		}
+	}
 	st, err := os.Stat(target)
 	if err == nil && st.IsDir() {
 		target = filepath.Join(target, "index.html")
@@ -2750,22 +2870,42 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 		http.NotFound(w, r)
 		return true
 	}
+	// Godot 网页版需要跨源隔离(SharedArrayBuffer)
+	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+	w.Header().Set("Cross-Origin-Embedder-Policy", "require-corp")
+	if ct, ok := webMIME[strings.ToLower(filepath.Ext(target))]; ok {
+		w.Header().Set("Content-Type", ct)
+	}
+	base := filepath.Base(target)
+	if strings.HasSuffix(strings.ToLower(base), ".html") {
+		raw, err := os.ReadFile(target)
+		if err != nil {
+			http.NotFound(w, r)
+			return true
+		}
+		body := rewriteIndexHTML(raw, s.webAssetVersion(webAbs))
+		sum := sha256.Sum256(body)
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])[:16]+`"`)
+		http.ServeContent(w, r, base, st.ModTime(), bytes.NewReader(body))
+		return true
+	}
 	f, err := os.Open(target)
 	if err != nil {
 		http.NotFound(w, r)
 		return true
 	}
 	defer f.Close()
-	if ct, ok := webMIME[strings.ToLower(filepath.Ext(target))]; ok {
-		w.Header().Set("Content-Type", ct)
+	if reqVer != "" && reqVer == s.webAssetVersion(webAbs) {
+		// URL 含当前内容版本:内容不变 URL 不变,可长期 immutable 缓存。
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		w.Header().Set("ETag", `"`+reqVer+"-"+base+`"`)
+	} else {
+		// 直链或旧版本:存缓存但每次条件校验,未变 304 不重下正文。
+		w.Header().Set("Cache-Control", "public, no-cache")
+		w.Header().Set("ETag", fmt.Sprintf(`"%x-%x"`, st.Size(), st.ModTime().UnixNano()))
 	}
-	// Godot 网页版需要跨源隔离(SharedArrayBuffer);index 不缓存保证拿新版
-	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
-	w.Header().Set("Cross-Origin-Embedder-Policy", "require-corp")
-	if strings.HasSuffix(strings.ToLower(target), ".html") {
-		w.Header().Set("Cache-Control", "no-cache")
-	}
-	http.ServeContent(w, r, filepath.Base(target), st.ModTime(), f)
+	http.ServeContent(w, r, base, st.ModTime(), f)
 	return true
 }
 

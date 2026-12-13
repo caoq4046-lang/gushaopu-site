@@ -83,6 +83,7 @@ type User struct {
 	ID        int64  `json:"id"`
 	Username  string `json:"username"`
 	Nickname  string `json:"nickname"`
+	Avatar    string `json:"avatar,omitempty"`
 	Email     string `json:"email"`
 	Salt      string `json:"salt"`
 	PassHash  string `json:"pass_hash"`
@@ -113,6 +114,10 @@ type Message struct {
 	SenderID   int64  `json:"sender_id"` // 0=系统公告
 	SenderName string `json:"sender_name"`
 	Text       string `json:"text"`
+	Type       string `json:"type,omitempty"` // text(默认)/image/video/file
+	URL        string `json:"url,omitempty"`
+	FileName   string `json:"file_name,omitempty"`
+	FileSize   int64  `json:"file_size,omitempty"`
 	At         int64  `json:"at"` // unix 毫秒
 }
 
@@ -516,12 +521,12 @@ func (s *Server) userByToken(token string) (*User, bool) {
 
 func userView(u *User) map[string]any {
 	return map[string]any{
-		"id": u.ID, "username": u.Username, "nickname": u.Nickname, "email": u.Email,
+		"id": u.ID, "username": u.Username, "nickname": u.Nickname, "email": u.Email, "avatar": u.Avatar,
 	}
 }
 
 func publicUserView(u *User) map[string]any {
-	return map[string]any{"id": u.ID, "username": u.Username, "nickname": u.Nickname}
+	return map[string]any{"id": u.ID, "username": u.Username, "nickname": u.Nickname, "avatar": u.Avatar}
 }
 
 // issueTokenLocked 发 token 并落盘。须持有 s.mu。
@@ -553,6 +558,9 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/dm", s.handleDM)
 	mux.HandleFunc("GET /api/messages", s.handleGetMessages)
 	mux.HandleFunc("POST /api/messages", s.handlePostMessage)
+	mux.HandleFunc("POST /api/upload", s.handleUpload)
+	mux.HandleFunc("POST /api/me/avatar", s.handleAvatar)
+	mux.HandleFunc("GET /files/{name}", s.handleFile)
 	mux.HandleFunc("POST /api/groups", s.handleCreateGroup)
 	mux.HandleFunc("GET /api/groups/{id}", s.handleGetGroup)
 	mux.HandleFunc("POST /api/groups/{id}/members", s.handleAddMember)
@@ -667,11 +675,34 @@ func sendMailCode(email, code string) error {
 		return nil
 	}
 	user := strings.TrimSpace(os.Getenv("SMTP_USER"))
-	pass := os.Getenv("SMTP_PASS")
+	pass := strings.ReplaceAll(os.Getenv("SMTP_PASS"), " ", "")
 	if user == "" || pass == "" {
 		return errors.New("SMTP 凭据未配置")
 	}
-	conn, err := net.DialTimeout("tcp", smtpAddr, 10*time.Second)
+	// 先试 587 STARTTLS,失败再试 465 隐式 TLS;每步错误都打日志便于定位。
+	if err := sendMailVia(user, pass, email, code, false); err != nil {
+		log.Printf("SMTP 587 发送失败: %v", err)
+		if err2 := sendMailVia(user, pass, email, code, true); err2 != nil {
+			log.Printf("SMTP 465 发送失败: %v", err2)
+			return err2
+		}
+	}
+	return nil
+}
+
+func sendMailVia(user, pass, email, code string, implicitTLS bool) error {
+	addr := smtpAddr
+	if implicitTLS {
+		addr = smtpHost + ":465"
+	}
+	var conn net.Conn
+	var err error
+	if implicitTLS {
+		d := &net.Dialer{Timeout: 10 * time.Second}
+		conn, err = tls.DialWithDialer(d, "tcp", addr, &tls.Config{ServerName: smtpHost})
+	} else {
+		conn, err = net.DialTimeout("tcp", addr, 10*time.Second)
+	}
 	if err != nil {
 		return err
 	}
@@ -682,8 +713,10 @@ func sendMailCode(email, code string) error {
 		return err
 	}
 	defer c.Close()
-	if err := c.StartTLS(&tls.Config{ServerName: smtpHost}); err != nil {
-		return err
+	if !implicitTLS {
+		if err := c.StartTLS(&tls.Config{ServerName: smtpHost}); err != nil {
+			return err
+		}
 	}
 	if err := c.Auth(smtp.PlainAuth("", user, pass, smtpHost)); err != nil {
 		return err
@@ -1127,9 +1160,14 @@ func (s *Server) messageViewLocked(m *Message) map[string]any {
 			name = u.Nickname
 		}
 	}
+	typ := m.Type
+	if typ == "" {
+		typ = "text"
+	}
 	return map[string]any{
 		"id": m.ID, "chat_id": m.ChatID, "sender_id": m.SenderID,
 		"sender_name": name, "text": m.Text, "at": m.At,
+		"type": typ, "url": m.URL, "file_name": m.FileName, "file_size": m.FileSize,
 	}
 }
 
@@ -1204,8 +1242,23 @@ func (s *Server) handleGetMessages(w http.ResponseWriter, r *http.Request) {
 // sendMessage 发消息核心(REST/WS 共用):校验、落盘、广播。
 // 返回消息视图与 HTTP 状态码(成功 200)。
 func (s *Server) sendMessage(sender *User, chatID, text string) (map[string]any, int, string) {
+	return s.sendMessageMedia(sender, chatID, text, "", "", "", 0)
+}
+
+func (s *Server) sendMessageMedia(sender *User, chatID, text, typ, url, fileName string, fileSize int64) (map[string]any, int, string) {
 	chatID = normalizeChatID(strings.TrimSpace(chatID))
 	text = strings.TrimSpace(text)
+	if typ != "image" && typ != "video" && typ != "file" {
+		typ = "text"
+	}
+	if typ != "text" {
+		if !strings.HasPrefix(url, "/files/") {
+			return nil, http.StatusBadRequest, "文件地址无效"
+		}
+		if text == "" {
+			text = fileName
+		}
+	}
 	if chatID == "" || text == "" {
 		return nil, http.StatusBadRequest, "chat_id 与 text 不能为空"
 	}
@@ -1227,6 +1280,10 @@ func (s *Server) sendMessage(sender *User, chatID, text string) (map[string]any,
 		SenderID:   sender.ID,
 		SenderName: sender.Nickname,
 		Text:       text,
+		Type:       typ,
+		URL:        url,
+		FileName:   fileName,
+		FileSize:   fileSize,
 		At:         nowMs(),
 	}
 	s.store.NextMsgID++
@@ -1252,13 +1309,17 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ChatID string `json:"chat_id"`
-		Text   string `json:"text"`
+		ChatID   string `json:"chat_id"`
+		Text     string `json:"text"`
+		Type     string `json:"type"`
+		URL      string `json:"url"`
+		FileName string `json:"file_name"`
+		FileSize int64  `json:"file_size"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	view, status, errMsg := s.sendMessage(me, req.ChatID, req.Text)
+	view, status, errMsg := s.sendMessageMedia(me, req.ChatID, req.Text, req.Type, req.URL, req.FileName, req.FileSize)
 	if status != http.StatusOK {
 		writeErr(w, status, errMsg)
 		return
@@ -1282,6 +1343,106 @@ func (s *Server) groupViewLocked(g *Group) map[string]any {
 		"members": members, "member_ids": append([]int64(nil), g.Members...),
 		"member_count": len(g.Members),
 	}
+}
+
+// ---------------------------------------------------------------------------
+// 文件上传 / 头像 / 文件下载
+// ---------------------------------------------------------------------------
+
+const maxUploadBytes = 25 << 20
+
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireUser(w, r); !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		writeErr(w, http.StatusBadRequest, "文件过大或格式不对(上限 25MB)")
+		return
+	}
+	f, hdr, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "缺少文件")
+		return
+	}
+	defer f.Close()
+	ext := strings.ToLower(filepath.Ext(hdr.Filename))
+	if len(ext) > 10 || strings.ContainsAny(ext, "/\\") {
+		ext = ".bin"
+	}
+	name := randHex(16) + ext
+	if err := os.MkdirAll("uploads", 0o755); err != nil {
+		writeErr(w, http.StatusInternalServerError, "存储失败")
+		return
+	}
+	dst, err := os.Create(filepath.Join("uploads", name))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "存储失败")
+		return
+	}
+	size, err := io.Copy(dst, f)
+	dst.Close()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "存储失败")
+		return
+	}
+	ct := hdr.Header.Get("Content-Type")
+	if ct == "" {
+		ct = mime.TypeByExtension(ext)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "url": "/files/" + name, "name": hdr.Filename, "size": size, "mime": ct,
+	})
+}
+
+func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
+	name := filepath.Base(r.PathValue("name"))
+	if name == "" || name != r.PathValue("name") {
+		http.NotFound(w, r)
+		return
+	}
+	p := filepath.Join("uploads", name)
+	f, err := os.Open(p)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(name)))
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	http.ServeContent(w, r, name, st.ModTime(), f)
+}
+
+func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
+	me, ok := s.requireUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		URL string `json:"url"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if !strings.HasPrefix(req.URL, "/files/") {
+		writeErr(w, http.StatusBadRequest, "头像地址无效")
+		return
+	}
+	s.mu.Lock()
+	me.Avatar = req.URL
+	s.saveLocked()
+	view := userView(me)
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": view})
 }
 
 func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
@@ -2072,9 +2233,13 @@ func (s *Server) wsReadLoop(conn *wsConn, user *User) {
 			return
 		}
 		var msg struct {
-			T      string `json:"t"`
-			ChatID string `json:"chat_id"`
-			Text   string `json:"text"`
+			T        string `json:"t"`
+			ChatID   string `json:"chat_id"`
+			Text     string `json:"text"`
+			Type     string `json:"type"`
+			URL      string `json:"url"`
+			FileName string `json:"file_name"`
+			FileSize int64  `json:"file_size"`
 		}
 		if err := json.Unmarshal(payload, &msg); err != nil {
 			continue
@@ -2095,7 +2260,7 @@ func (s *Server) wsReadLoop(conn *wsConn, user *User) {
 				conn.enqueueJSON(map[string]any{"t": "error", "error": "账号已被封禁"})
 				return
 			}
-			_, status, errMsg := s.sendMessage(user, msg.ChatID, msg.Text)
+			_, status, errMsg := s.sendMessageMedia(user, msg.ChatID, msg.Text, msg.Type, msg.URL, msg.FileName, msg.FileSize)
 			if status != http.StatusOK {
 				conn.enqueueJSON(map[string]any{"t": "error", "error": errMsg, "chat_id": msg.ChatID})
 			}

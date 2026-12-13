@@ -18,19 +18,26 @@ package main
 
 import (
 	"bufio"
+	"compress/gzip"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	cryptorand "crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"mime"
 	"net"
 	"net/http"
@@ -2543,11 +2550,150 @@ func main() {
 		dataPath = "data.json"
 	}
 	srv := newServer(dataPath)
+	handler := gzipMiddleware(requireTLS(srv.handler()))
 	httpSrv := &http.Server{
-		Addr:              fmt.Sprintf("0.0.0.0:%d", port),
-		Handler:           srv.handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port))
+	if err != nil {
+		log.Fatalf("监听失败: %v", err)
+	}
+	cert, fp, err := loadOrCreateCert(filepath.Dir(dataPath))
+	if err != nil {
+		log.Fatalf("TLS 证书准备失败: %v", err)
 	}
 	log.Printf("聊天服务端启动:监听 0.0.0.0:%d,数据文件 %s", port, dataPath)
-	log.Fatal(httpSrv.ListenAndServe())
+	log.Printf("TLS 证书 SHA-256 指纹: %s", fp)
+	log.Fatal(httpSrv.Serve(&muxListener{Listener: ln, cert: cert}))
+}
+
+// muxListener 在同一端口分流 TLS 与明文:首字节 0x16(TLS ClientHello)走 TLS,其余按明文 HTTP。
+type muxListener struct {
+	net.Listener
+	cert *tls.Certificate
+}
+
+func (m *muxListener) Accept() (net.Conn, error) {
+	for {
+		c, err := m.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		br := bufio.NewReader(c)
+		b, err := br.Peek(1)
+		if err != nil {
+			c.Close()
+			continue
+		}
+		pc := &peekConn{Conn: c, r: br}
+		if b[0] == 0x16 {
+			return tls.Server(pc, &tls.Config{Certificates: []tls.Certificate{*m.cert}, MinVersion: tls.VersionTLS12}), nil
+		}
+		return pc, nil
+	}
+}
+
+type peekConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (p *peekConn) Read(b []byte) (int, error) { return p.r.Read(b) }
+
+// requireTLS:明文连接只放行 /health(探活),其余一律拒绝,保证业务流量全部加密。
+// 线路一经 Altare 域名边缘终止 TLS 后以明文转发,带 X-Forwarded-Proto: https,视为加密。
+func requireTLS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		encrypted := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		if !encrypted && r.URL.Path != "/health" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"ok":false,"error":"请使用加密线路"}`)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// loadOrCreateCert 读取或生成自签证书(ECDSA P-256),存于数据文件同目录,返回证书与指纹。
+func loadOrCreateCert(dir string) (*tls.Certificate, string, error) {
+	certPath := filepath.Join(dir, "tls-cert.pem")
+	keyPath := filepath.Join(dir, "tls-key.pem")
+	if certPEM, err := os.ReadFile(certPath); err == nil {
+		if keyPEM, err := os.ReadFile(keyPath); err == nil {
+			if cert, err := tls.X509KeyPair(certPEM, keyPEM); err == nil {
+				sum := sha256.Sum256(cert.Certificate[0])
+				return &cert, hex.EncodeToString(sum[:]), nil
+			}
+		}
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	if err != nil {
+		return nil, "", err
+	}
+	serial, err := cryptorand.Int(cryptorand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, "", err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "sg-sgp06.altare.global"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().AddDate(10, 0, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"sg-sgp06.altare.global", "realistic-fps.go.altare.global", "localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(cryptorand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return nil, "", err
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, "", err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	_ = os.WriteFile(certPath, certPEM, 0o644)
+	_ = os.WriteFile(keyPath, keyPEM, 0o600)
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, "", err
+	}
+	sum := sha256.Sum256(der)
+	return &cert, hex.EncodeToString(sum[:]), nil
+}
+
+// gzipMiddleware 对文本类响应做 gzip 压缩(跳过 WebSocket 与已压缩媒体)。
+func gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws" || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gz := gzip.NewWriter(w)
+		defer gz.Close()
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		next.ServeHTTP(&gzipWriter{ResponseWriter: w, w: gz}, r)
+	})
+}
+
+type gzipWriter struct {
+	http.ResponseWriter
+	w io.Writer
+}
+
+func (g *gzipWriter) Write(b []byte) (int, error) {
+	g.Header().Del("Content-Length")
+	return g.w.Write(b)
+}
+
+func (g *gzipWriter) Flush() {
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }

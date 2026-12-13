@@ -2838,7 +2838,7 @@ func (p *peekConn) Read(b []byte) (int, error) { return p.r.Read(b) }
 // 线路一经 Altare 域名边缘终止 TLS 后以明文转发,带 X-Forwarded-Proto: https,视为加密。
 func requireTLS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		encrypted := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		encrypted := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") || r.Header.Get("CF-Ray") != ""
 		if !encrypted && r.URL.Path != "/health" {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusForbidden)

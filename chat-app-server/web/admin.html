@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>聊天 · 管理后台</title>
+<style>
+:root{
+  --bg:#FAF7F2; --bg-deep:#F1E8DB; --surface:#FFFFFF; --surface-soft:#FFF8F1;
+  --fill:#F3EDE3; --ink:#2B2118; --muted:#8A7B6B; --faint:#B4A48F;
+  --brand:#D97757; --brand-dark:#BE5A3B; --brand-soft:#FBE9E1; --brand-tint:#FDF1EA;
+  --line:#EFE4D6; --green:#3FA46A; --red:#E5484D; --red-soft:#FDECEC; --amber:#D9930D;
+  --r-lg:22px; --r-md:16px;
+  --ease:cubic-bezier(0.34,1.56,0.64,1);
+  --shadow-sm:0 4px 14px rgba(130,78,42,.08);
+  --shadow:0 10px 30px rgba(130,78,42,.10);
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  background:var(--bg); color:var(--ink); font-size:14.5px; line-height:1.55;
+}
+.wrap{max-width:1020px;margin:0 auto;padding:0 18px 48px}
+/* ---------- login ---------- */
+.login-box{max-width:400px;margin:12vh auto 0;padding:0 18px}
+.logo-badge{
+  width:64px;height:64px;margin:0 auto 14px;border-radius:22px;
+  background:linear-gradient(145deg,#E8926F,#D97757 55%,#C05B3A);
+  display:flex;align-items:center;justify-content:center;color:#fff;
+  box-shadow:0 12px 26px rgba(217,119,87,.32);animation:popIn .65s var(--ease) both;
+}
+.logo-badge svg{width:32px;height:32px}
+@keyframes popIn{0%{opacity:0;transform:scale(.5) rotate(-8deg)}60%{opacity:1;transform:scale(1.12) rotate(2deg)}100%{transform:scale(1) rotate(0)}}
+@keyframes riseIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+@keyframes itemIn{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}
+.login-box h1{font-size:23px;text-align:center;margin:0 0 4px}
+.login-box p{text-align:center;color:var(--muted);margin:0 0 20px;font-size:13.5px}
+/* ---------- shared ---------- */
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:var(--shadow-sm);padding:20px}
+.btn{
+  appearance:none;border:none;cursor:pointer;font:inherit;font-weight:600;font-size:14px;
+  border-radius:13px;padding:10px 17px;display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  transition:transform .35s var(--ease), background .2s, opacity .2s;user-select:none;
+}
+.btn:active{transform:scale(.94)}
+.btn:disabled{opacity:.55;cursor:default}
+.btn-primary{background:var(--brand);color:#fff;box-shadow:0 7px 18px rgba(217,119,87,.3)}
+.btn-primary:hover{background:var(--brand-dark)}
+.btn-tonal{background:var(--brand-soft);color:var(--brand-dark)}
+.btn-outline{background:var(--surface);border:1.5px solid var(--line);color:var(--ink)}
+.btn-danger{background:var(--red-soft);color:var(--red)}
+.btn-ghost{background:transparent;color:var(--muted)}
+.btn-block{width:100%}
+.btn-sm{padding:6px 12px;font-size:12.5px;border-radius:10px}
+.field{margin-bottom:14px}
+.field label{display:block;font-size:13px;font-weight:600;color:var(--muted);margin:0 0 7px 3px}
+.input,textarea.input{
+  width:100%;border:2px solid transparent;background:var(--fill);border-radius:14px;
+  padding:11px 15px;font:inherit;font-size:14.5px;color:var(--ink);outline:none;
+  transition:border-color .2s, background .2s;
+}
+.input:focus{border-color:var(--brand);background:#fff}
+.input::placeholder{color:var(--faint)}
+textarea.input{resize:vertical;min-height:88px}
+.hint{font-size:13px;color:var(--muted)}
+/* ---------- header ---------- */
+header.top{
+  position:sticky;top:0;z-index:20;background:rgba(250,247,242,.92);backdrop-filter:blur(8px);
+  border-bottom:1px solid var(--line);
+}
+.top-inner{max-width:1020px;margin:0 auto;padding:13px 18px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.top-inner h1{font-size:19px;margin:0;flex:1;min-width:140px}
+.top-inner h1 span{color:var(--brand-dark)}
+nav.anchors{display:flex;gap:4px;flex-wrap:wrap}
+nav.anchors a{
+  color:var(--muted);text-decoration:none;font-weight:600;font-size:13.5px;
+  padding:7px 12px;border-radius:11px;transition:background .2s,color .2s;
+}
+nav.anchors a:hover{background:var(--brand-soft);color:var(--brand-dark)}
+/* ---------- sections ---------- */
+section.block{margin-top:26px;animation:riseIn .5s var(--ease) both}
+.block-head{display:flex;align-items:center;gap:10px;margin:0 2px 12px}
+.block-head h2{font-size:17px;margin:0;flex:1}
+.block-head .count{font-size:12.5px;color:var(--muted);font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.stat{
+  background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);
+  padding:18px;box-shadow:var(--shadow-sm);animation:itemIn .5s var(--ease) both;
+}
+.stat .num{font-size:30px;font-weight:800;letter-spacing:.3px;line-height:1.1}
+.stat .lbl{font-size:13px;color:var(--muted);margin-top:3px;font-weight:600}
+.stat.hot .num{color:var(--brand-dark)}
+/* ---------- tables ---------- */
+.table-wrap{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:var(--shadow-sm);overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:560px}
+th{
+  text-align:left;font-size:12.5px;color:var(--muted);font-weight:700;letter-spacing:.3px;
+  padding:12px 14px;border-bottom:1px solid var(--line);background:var(--surface-soft);white-space:nowrap;
+}
+td{padding:11px 14px;border-bottom:1px solid var(--line);vertical-align:middle}
+tr:last-child td{border-bottom:none}
+tr:hover td{background:#FFFCF7}
+.cell-main{font-weight:700}
+.cell-sub{font-size:12.5px;color:var(--muted)}
+.actions{display:flex;gap:7px;flex-wrap:wrap;justify-content:flex-end}
+td.right,th.right{text-align:right}
+.badge{display:inline-block;font-size:11px;font-weight:700;padding:2px 8px;border-radius:8px;vertical-align:1px}
+.badge-brand{background:var(--brand);color:#fff}
+.badge-red{background:var(--red-soft);color:var(--red)}
+.badge-green{background:#E5F3EB;color:#2E7D52}
+.badge-gray{background:var(--fill);color:var(--muted)}
+.empty{text-align:center;color:var(--muted);padding:34px 20px;font-size:14px}
+.avatar{
+  width:34px;height:34px;border-radius:50%;color:#fff;font-weight:700;font-size:14px;
+  display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;margin-right:9px;
+}
+.user-cell{display:flex;align-items:center}
+/* ---------- toast / modal ---------- */
+.toast{
+  position:fixed;top:16px;left:50%;transform:translateX(-50%) translateY(-14px) scale(.94);
+  max-width:90vw;background:#3A2C20;color:#FFF6EC;padding:11px 18px;border-radius:15px;
+  font-size:14px;font-weight:600;box-shadow:0 12px 30px rgba(43,33,24,.28);
+  opacity:0;pointer-events:none;z-index:200;text-align:center;transition:all .45s var(--ease);
+}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0) scale(1)}
+.toast.error{background:#A93226}
+.toast.ok{background:#2E7D52}
+.modal-wrap{position:fixed;inset:0;z-index:150;display:none;align-items:center;justify-content:center;padding:18px}
+.modal-wrap.open{display:flex}
+.modal-mask{position:absolute;inset:0;background:rgba(43,33,24,.42);animation:fadeIn .25s both}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+.modal{
+  position:relative;background:var(--surface);border-radius:22px;padding:24px;max-width:400px;width:100%;
+  box-shadow:var(--shadow);animation:popIn .45s var(--ease) both;
+}
+.modal h3{margin:0 0 8px;font-size:17px}
+.modal p{margin:0 0 18px;color:var(--muted);font-size:14px}
+.modal .row{display:flex;gap:10px}
+.modal .row .btn{flex:1}
+.hidden{display:none !important}
+.base-note{font-size:12px;color:var(--faint);text-align:center;margin-top:14px;word-break:break-all}
+</style>
+</head>
+<body>
+
+<!-- ============ 登录 ============ -->
+<div id="viewLogin">
+  <div class="login-box">
+    <div class="logo-badge">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+    </div>
+    <h1>管理后台</h1>
+    <p>输入管理密码进入</p>
+    <div class="card" style="animation:riseIn .5s var(--ease) .1s both">
+      <div class="field">
+        <label for="adminPassword">管理密码</label>
+        <input class="input" id="adminPassword" type="password" autocomplete="current-password" placeholder="输入管理密码">
+      </div>
+      <button class="btn btn-primary btn-block" id="btnAdminLogin">进入后台</button>
+    </div>
+    <div class="base-note" id="baseNote"></div>
+  </div>
+</div>
+
+<!-- ============ 后台主体 ============ -->
+<div id="viewAdmin" class="hidden">
+  <header class="top">
+    <div class="top-inner">
+      <h1>聊天 <span>管理后台</span></h1>
+      <nav class="anchors">
+        <a href="#secOverview">概览</a>
+        <a href="#secUsers">用户</a>
+        <a href="#secGroups">群聊</a>
+        <a href="#secChannels">频道</a>
+        <a href="#secAnnounce">公告</a>
+      </nav>
+      <button class="btn btn-tonal btn-sm" id="btnRefresh">刷新</button>
+      <button class="btn btn-ghost btn-sm" id="btnAdminLogout">退出</button>
+    </div>
+  </header>
+
+  <div class="wrap">
+    <section class="block" id="secOverview">
+      <div class="block-head"><h2>概览</h2><span class="count" id="overviewAt"></span></div>
+      <div class="stats">
+        <div class="stat" style="animation-delay:.02s"><div class="num" id="statUsers">—</div><div class="lbl">注册用户</div></div>
+        <div class="stat" style="animation-delay:.08s"><div class="num" id="statMessages">—</div><div class="lbl">消息总数</div></div>
+        <div class="stat hot" style="animation-delay:.14s"><div class="num" id="statOnline">—</div><div class="lbl">当前在线</div></div>
+        <div class="stat" style="animation-delay:.2s"><div class="num" id="statGroups">—</div><div class="lbl">群聊</div></div>
+        <div class="stat" style="animation-delay:.26s"><div class="num" id="statChannels">—</div><div class="lbl">频道</div></div>
+      </div>
+    </section>
+
+    <section class="block" id="secAnnounce">
+      <div class="block-head"><h2>官方公告</h2></div>
+      <div class="card">
+        <div class="field" style="margin-bottom:12px">
+          <label for="announceText">公告内容（发送到官方群）</label>
+          <textarea class="input" id="announceText" maxlength="1000" placeholder="写一条公告，所有人都会在官方群看到"></textarea>
+        </div>
+        <button class="btn btn-primary" id="btnAnnounce">发送公告</button>
+      </div>
+    </section>
+
+    <section class="block" id="secUsers">
+      <div class="block-head"><h2>用户管理</h2><span class="count" id="usersCount"></span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>用户</th><th>邮箱</th><th>注册时间</th><th>状态</th><th class="right">操作</th></tr></thead>
+          <tbody id="usersBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="block" id="secGroups">
+      <div class="block-head"><h2>群聊管理</h2><span class="count" id="groupsCount"></span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>群名称</th><th>成员数</th><th>创建时间</th><th class="right">操作</th></tr></thead>
+          <tbody id="groupsBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="block" id="secChannels">
+      <div class="block-head"><h2>频道管理</h2><span class="count" id="channelsCount"></span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>频道</th><th>订阅数</th><th>创建时间</th><th class="right">操作</th></tr></thead>
+          <tbody id="channelsBody"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- ============ 确认弹窗 ============ -->
+<div class="modal-wrap" id="confirmWrap">
+  <div class="modal-mask" id="confirmMask"></div>
+  <div class="modal">
+    <h3 id="confirmTitle">确认操作</h3>
+    <p id="confirmText"></p>
+    <div class="row">
+      <button class="btn btn-outline" id="confirmCancel">取消</button>
+      <button class="btn btn-danger" id="confirmOk">确定</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script>
+"use strict";
+/* API 基址：同源优先（服务端托管时取 location.origin），file 打开时回落沙盒一 */
+var API_BASE = /^https?:$/.test(location.protocol) ? location.origin : "https://realistic-fps.go.altare.global";
+var SS_KEY = "chat_admin_token";
+var adminToken = sessionStorage.getItem(SS_KEY) || "";
+
+function $(id) { return document.getElementById(id); }
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
+}
+function sid(v) { return v == null ? "" : String(v); }
+function asArray(data, keys) {
+  if (Array.isArray(data)) return data;
+  if (data && typeof data === "object") {
+    for (var i = 0; i < keys.length; i++) if (Array.isArray(data[keys[i]])) return data[keys[i]];
+  }
+  return [];
+}
+var AV_COLORS = ["#D97757", "#C97B4A", "#B4656F", "#7D8C5C", "#5B8C7B", "#6C7EB8", "#9A6FB5", "#C2554D", "#4E7FA0", "#A67C3D"];
+function colorFor(str) {
+  var h = 0, s = String(str || "?");
+  for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return AV_COLORS[h % AV_COLORS.length];
+}
+function firstChar(name) { var s = String(name || "?").trim(); return s ? Array.from(s)[0] : "?"; }
+function pad2(n) { return (n < 10 ? "0" : "") + n; }
+function fmtDate(v) {
+  if (v == null || v === "") return "—";
+  var t = typeof v === "number" ? (v < 1e12 ? v * 1000 : v) : Date.parse(v);
+  if (isNaN(t)) return "—";
+  var d = new Date(t);
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+}
+
+/* ---------- toast / confirm ---------- */
+var toastTimer = null;
+function toast(msg, kind) {
+  var t = $("toast");
+  t.textContent = msg;
+  t.className = "toast show" + (kind ? " " + kind : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(function () { t.className = "toast" + (kind ? " " + kind : ""); }, 2600);
+}
+var confirmCb = null;
+function confirmAction(title, text, okText, cb) {
+  $("confirmTitle").textContent = title;
+  $("confirmText").textContent = text;
+  $("confirmOk").textContent = okText || "确定";
+  confirmCb = cb;
+  $("confirmWrap").classList.add("open");
+}
+$("confirmCancel").addEventListener("click", function () { $("confirmWrap").classList.remove("open"); confirmCb = null; });
+$("confirmMask").addEventListener("click", function () { $("confirmWrap").classList.remove("open"); confirmCb = null; });
+$("confirmOk").addEventListener("click", function () {
+  $("confirmWrap").classList.remove("open");
+  if (confirmCb) confirmCb();
+  confirmCb = null;
+});
+
+/* ---------- API ---------- */
+function api(path, opts) {
+  opts = opts || {};
+  var headers = { "Content-Type": "application/json" };
+  if (adminToken) headers["X-Admin-Token"] = adminToken;
+  var init = { method: opts.method || "GET", headers: headers };
+  if (opts.body !== undefined) init.body = JSON.stringify(opts.body);
+  return fetch(API_BASE + path, init).then(function (res) {
+    return res.text().then(function (txt) {
+      var data = null;
+      try { data = txt ? JSON.parse(txt) : {}; } catch (e) { data = {}; }
+      if (res.status === 401 && adminToken) {
+        adminToken = "";
+        sessionStorage.removeItem(SS_KEY);
+        showLogin();
+        throw new Error("登录已过期，请重新登录");
+      }
+      if (!res.ok || data.ok === false) {
+        var err = new Error(data.error || ("请求失败（" + res.status + "）"));
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    });
+  }, function () { throw new Error("网络连不上服务器"); });
+}
+/* 删除类操作：优先 DELETE，服务端不支持时回落 POST .../delete 或 .../dissolve */
+function deleteWithFallback(path, fallbackPath) {
+  return api(path, { method: "DELETE" }).catch(function (e) {
+    if (e.status === 404 || e.status === 405) return api(fallbackPath, { method: "POST", body: {} });
+    throw e;
+  });
+}
+function setBusy(btn, busy, busyText) {
+  if (busy) { btn.dataset.old = btn.textContent; btn.textContent = busyText; btn.disabled = true; }
+  else { btn.textContent = btn.dataset.old || btn.textContent; btn.disabled = false; }
+}
+
+/* ---------- 登录 ---------- */
+function showLogin() {
+  $("viewLogin").classList.remove("hidden");
+  $("viewAdmin").classList.add("hidden");
+}
+function showAdmin() {
+  $("viewLogin").classList.add("hidden");
+  $("viewAdmin").classList.remove("hidden");
+  loadAll();
+}
+$("btnAdminLogin").addEventListener("click", function () {
+  var pw = $("adminPassword").value;
+  if (!pw) return toast("先输入管理密码", "error");
+  var btn = $("btnAdminLogin"); setBusy(btn, true, "验证中…");
+  api("/api/admin/login", { method: "POST", body: { password: pw } }).then(function (data) {
+    adminToken = data.token || "";
+    if (!adminToken) throw new Error("登录失败：服务器未返回令牌");
+    sessionStorage.setItem(SS_KEY, adminToken);
+    $("adminPassword").value = "";
+    toast("已进入后台", "ok");
+    showAdmin();
+  }, function (e) { toast(e.message, "error"); }).then(function () { setBusy(btn, false); });
+});
+$("adminPassword").addEventListener("keydown", function (e) { if (e.key === "Enter") $("btnAdminLogin").click(); });
+$("btnAdminLogout").addEventListener("click", function () {
+  adminToken = "";
+  sessionStorage.removeItem(SS_KEY);
+  showLogin();
+  toast("已退出后台", "ok");
+});
+$("btnRefresh").addEventListener("click", function () { loadAll(); toast("已刷新", "ok"); });
+
+/* ---------- 概览 ---------- */
+function pickNum(o, keys) {
+  for (var i = 0; i < keys.length; i++) if (o && o[keys[i]] != null) return o[keys[i]];
+  return "—";
+}
+function loadOverview() {
+  return api("/api/admin/overview").then(function (data) {
+    var o = data.overview || data;
+    $("statUsers").textContent = pickNum(o, ["users", "user_count", "total_users"]);
+    $("statMessages").textContent = pickNum(o, ["messages", "message_count", "total_messages"]);
+    $("statOnline").textContent = pickNum(o, ["online", "online_users", "online_count"]);
+    $("statGroups").textContent = pickNum(o, ["groups", "group_count", "total_groups"]);
+    $("statChannels").textContent = pickNum(o, ["channels", "channel_count", "total_channels"]);
+    var now = new Date();
+    $("overviewAt").textContent = "更新于 " + pad2(now.getHours()) + ":" + pad2(now.getMinutes()) + ":" + pad2(now.getSeconds());
+  }, function (e) { toast("概览加载失败：" + e.message, "error"); });
+}
+
+/* ---------- 用户 ---------- */
+function userBanned(u) { return u.banned === true || u.is_banned === true || u.status === "banned"; }
+function loadUsers() {
+  return api("/api/admin/users").then(function (data) {
+    var users = asArray(data, ["users", "list"]);
+    $("usersCount").textContent = "共 " + users.length + " 人";
+    var body = $("usersBody");
+    if (!users.length) { body.innerHTML = '<tr><td colspan="5" class="empty">暂无用户</td></tr>'; return; }
+    body.innerHTML = users.map(function (u) {
+      var nick = u.nickname || u.username || "?";
+      var banned = userBanned(u);
+      var online = u.online === true;
+      return "<tr>" +
+        '<td><span class="user-cell"><span class="avatar" style="background:' + colorFor(nick) + '">' + esc(firstChar(nick)) + "</span>" +
+        '<span><span class="cell-main">' + esc(nick) + '</span><br><span class="cell-sub">@' + esc(u.username || "") + "</span></span></span></td>" +
+        "<td>" + esc(u.email || "—") + "</td>" +
+        "<td>" + esc(fmtDate(u.created_at != null ? u.created_at : u.registered_at)) + "</td>" +
+        "<td>" + (banned ? '<span class="badge badge-red">已封禁</span>' : (online ? '<span class="badge badge-green">在线</span>' : '<span class="badge badge-gray">正常</span>')) + "</td>" +
+        '<td class="right"><span class="actions">' +
+        (banned
+          ? '<button class="btn btn-tonal btn-sm" data-unban="' + esc(sid(u.id)) + '">解封</button>'
+          : '<button class="btn btn-outline btn-sm" data-ban="' + esc(sid(u.id)) + '">封禁</button>') +
+        '<button class="btn btn-danger btn-sm" data-deluser="' + esc(sid(u.id)) + '" data-name="' + esc(u.username || nick) + '">删除</button>' +
+        "</span></td></tr>";
+    }).join("");
+    body.querySelectorAll("[data-ban]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var id = b.getAttribute("data-ban");
+        api("/api/admin/users/" + encodeURIComponent(id) + "/ban", { method: "POST", body: {} }).then(function () {
+          toast("已封禁该用户", "ok"); loadUsers(); loadOverview();
+        }, function (e) { toast(e.message, "error"); });
+      });
+    });
+    body.querySelectorAll("[data-unban]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var id = b.getAttribute("data-unban");
+        api("/api/admin/users/" + encodeURIComponent(id) + "/unban", { method: "POST", body: {} }).then(function () {
+          toast("已解封", "ok"); loadUsers(); loadOverview();
+        }, function (e) { toast(e.message, "error"); });
+      });
+    });
+    body.querySelectorAll("[data-deluser]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var id = b.getAttribute("data-deluser"), name = b.getAttribute("data-name");
+        confirmAction("删除用户", "确定要删除用户「" + name + "」吗？该账号及其数据将被移除，此操作不可恢复。", "删除", function () {
+          deleteWithFallback("/api/admin/users/" + encodeURIComponent(id), "/api/admin/users/" + encodeURIComponent(id) + "/delete").then(function () {
+            toast("用户已删除", "ok"); loadUsers(); loadOverview();
+          }, function (e) { toast(e.message, "error"); });
+        });
+      });
+    });
+  }, function (e) {
+    $("usersBody").innerHTML = '<tr><td colspan="5" class="empty">用户加载失败：' + esc(e.message) + "</td></tr>";
+  });
+}
+
+/* ---------- 群聊 ---------- */
+function groupIsOfficial(g) { return g.official === true || g.is_official === true || sid(g.id) === "official"; }
+function groupMemberCount(g) {
+  if (g.member_count != null) return g.member_count;
+  if (g.members_count != null) return g.members_count;
+  if (Array.isArray(g.members)) return g.members.length;
+  return "—";
+}
+function loadGroups() {
+  return api("/api/admin/groups").then(function (data) {
+    var groups = asArray(data, ["groups", "list"]);
+    groups.sort(function (a, b) { return (groupIsOfficial(a) ? 0 : 1) - (groupIsOfficial(b) ? 0 : 1); });
+    $("groupsCount").textContent = "共 " + groups.length + " 个";
+    var body = $("groupsBody");
+    if (!groups.length) { body.innerHTML = '<tr><td colspan="4" class="empty">暂无群聊</td></tr>'; return; }
+    body.innerHTML = groups.map(function (g) {
+      var official = groupIsOfficial(g);
+      return "<tr>" +
+        '<td><span class="cell-main">' + esc(g.name || g.title || "未命名群") + "</span>" +
+        (official ? ' <span class="badge badge-brand">官方群</span>' : "") +
+        '<br><span class="cell-sub">ID: ' + esc(sid(g.id)) + "</span></td>" +
+        "<td>" + esc(groupMemberCount(g)) + "</td>" +
+        "<td>" + esc(fmtDate(g.created_at)) + "</td>" +
+        '<td class="right">' + (official
+          ? '<span class="cell-sub">不可解散</span>'
+          : '<button class="btn btn-danger btn-sm" data-dissolve="' + esc(sid(g.id)) + '" data-name="' + esc(g.name || g.title || "") + '">解散</button>') +
+        "</td></tr>";
+    }).join("");
+    body.querySelectorAll("[data-dissolve]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var id = b.getAttribute("data-dissolve"), name = b.getAttribute("data-name");
+        confirmAction("解散群聊", "确定要解散群聊「" + name + "」吗？群内成员将被移出，此操作不可恢复。", "解散", function () {
+          deleteWithFallback("/api/admin/groups/" + encodeURIComponent(id), "/api/admin/groups/" + encodeURIComponent(id) + "/dissolve").then(function () {
+            toast("群聊已解散", "ok"); loadGroups(); loadOverview();
+          }, function (e) { toast(e.message, "error"); });
+        });
+      });
+    });
+  }, function (e) {
+    $("groupsBody").innerHTML = '<tr><td colspan="4" class="empty">群聊加载失败：' + esc(e.message) + "</td></tr>";
+  });
+}
+
+/* ---------- 频道 ---------- */
+function channelSubs(ch) { return ch.subscribers != null ? ch.subscribers : (ch.subscriber_count != null ? ch.subscriber_count : (ch.subs != null ? ch.subs : "—")); }
+function loadChannels() {
+  return api("/api/admin/channels").then(function (data) {
+    var channels = asArray(data, ["channels", "list"]);
+    $("channelsCount").textContent = "共 " + channels.length + " 个";
+    var body = $("channelsBody");
+    if (!channels.length) { body.innerHTML = '<tr><td colspan="4" class="empty">暂无频道</td></tr>'; return; }
+    body.innerHTML = channels.map(function (ch) {
+      return "<tr>" +
+        '<td><span class="cell-main">' + esc(ch.name || "未命名频道") + "</span>" +
+        '<br><span class="cell-sub">' + esc(ch.desc || ch.description || "暂无简介") + "</span></td>" +
+        "<td>" + esc(channelSubs(ch)) + "</td>" +
+        "<td>" + esc(fmtDate(ch.created_at)) + "</td>" +
+        '<td class="right"><button class="btn btn-danger btn-sm" data-delchannel="' + esc(sid(ch.id)) + '" data-name="' + esc(ch.name || "") + '">删除</button></td></tr>';
+    }).join("");
+    body.querySelectorAll("[data-delchannel]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var id = b.getAttribute("data-delchannel"), name = b.getAttribute("data-name");
+        confirmAction("删除频道", "确定要删除频道「" + name + "」吗？频道帖子将一并移除，此操作不可恢复。", "删除", function () {
+          deleteWithFallback("/api/admin/channels/" + encodeURIComponent(id), "/api/admin/channels/" + encodeURIComponent(id) + "/delete").then(function () {
+            toast("频道已删除", "ok"); loadChannels(); loadOverview();
+          }, function (e) { toast(e.message, "error"); });
+        });
+      });
+    });
+  }, function (e) {
+    $("channelsBody").innerHTML = '<tr><td colspan="4" class="empty">频道加载失败：' + esc(e.message) + "</td></tr>";
+  });
+}
+
+/* ---------- 公告 ---------- */
+$("btnAnnounce").addEventListener("click", function () {
+  var text = $("announceText").value.trim();
+  if (!text) return toast("先写点公告内容", "error");
+  var btn = $("btnAnnounce"); setBusy(btn, true, "发送中…");
+  api("/api/admin/announce", { method: "POST", body: { text: text } }).then(function () {
+    $("announceText").value = "";
+    toast("公告已发送到官方群", "ok");
+    loadOverview();
+  }, function (e) { toast(e.message, "error"); }).then(function () { setBusy(btn, false); });
+});
+
+/* ---------- 初始化 ---------- */
+function loadAll() {
+  loadOverview();
+  loadUsers();
+  loadGroups();
+  loadChannels();
+}
+$("baseNote").textContent = "API 基址：" + API_BASE;
+if (adminToken) {
+  api("/api/admin/overview").then(function () { showAdmin(); }, function () { showLogin(); });
+} else {
+  showLogin();
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,1494 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>聊天</title>
+<style>
+:root{
+  --bg:#FAF7F2; --bg-deep:#F1E8DB; --surface:#FFFFFF; --surface-soft:#FFF8F1;
+  --fill:#F3EDE3; --ink:#2B2118; --muted:#8A7B6B; --faint:#B4A48F;
+  --brand:#D97757; --brand-dark:#BE5A3B; --brand-soft:#FBE9E1; --brand-tint:#FDF1EA;
+  --line:#EFE4D6; --green:#3FA46A; --red:#E5484D; --red-soft:#FDECEC;
+  --r-lg:24px; --r-md:18px; --r-sm:14px;
+  --ease:cubic-bezier(0.34,1.56,0.64,1);
+  --ease-soft:cubic-bezier(0.22,1,0.36,1);
+  --shadow:0 10px 30px rgba(130,78,42,.10);
+  --shadow-sm:0 4px 14px rgba(130,78,42,.08);
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  background:var(--bg-deep); color:var(--ink); font-size:15px; line-height:1.5;
+}
+.app{
+  max-width:520px; margin:0 auto; height:100vh; height:100dvh;
+  background:var(--bg); position:relative; overflow:hidden;
+  box-shadow:0 0 40px rgba(130,78,42,.12); display:flex; flex-direction:column;
+}
+/* ---------- views ---------- */
+.view{display:none; flex:1; min-height:0; flex-direction:column}
+.view.active{display:flex; animation:viewIn .5s var(--ease) both}
+.view.slide-in.active{animation:slideIn .5s var(--ease) both}
+@keyframes viewIn{from{opacity:0; transform:translateY(18px) scale(.985)} to{opacity:1; transform:none}}
+@keyframes slideIn{from{opacity:0; transform:translateX(56px)} to{opacity:1; transform:none}}
+.scroll{flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch}
+.pad{padding:20px 20px 28px}
+/* ---------- brand / hero ---------- */
+.hero{padding:44px 24px 8px; text-align:center}
+.logo-badge{
+  width:76px;height:76px;margin:0 auto 16px;border-radius:26px;
+  background:linear-gradient(145deg,#E8926F,#D97757 55%,#C05B3A);
+  display:flex;align-items:center;justify-content:center;color:#fff;
+  box-shadow:0 14px 30px rgba(217,119,87,.35);
+  animation:popIn .7s var(--ease) both;
+}
+.logo-badge svg{width:40px;height:40px}
+.hero h1{font-size:26px;margin:0 0 6px;letter-spacing:.5px;animation:riseIn .6s var(--ease) .08s both}
+.hero p{margin:0;color:var(--muted);font-size:14px;animation:riseIn .6s var(--ease) .16s both}
+@keyframes popIn{0%{opacity:0;transform:scale(.5) rotate(-8deg)}60%{opacity:1;transform:scale(1.12) rotate(2deg)}100%{transform:scale(1) rotate(0)}}
+@keyframes riseIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+/* ---------- cards / buttons / inputs ---------- */
+.card{
+  background:var(--surface); border:1px solid var(--line); border-radius:var(--r-lg);
+  box-shadow:var(--shadow-sm); padding:20px;
+}
+.btn{
+  appearance:none;border:none;cursor:pointer;font:inherit;font-weight:600;
+  border-radius:16px;padding:13px 20px;font-size:15px;
+  transition:transform .35s var(--ease), background .2s, box-shadow .2s, opacity .2s;
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;user-select:none;
+}
+.btn:active{transform:scale(.94)}
+.btn:disabled{opacity:.55;cursor:default}
+.btn:disabled:active{transform:none}
+.btn-primary{background:var(--brand);color:#fff;box-shadow:0 8px 20px rgba(217,119,87,.32)}
+.btn-primary:hover{background:var(--brand-dark)}
+.btn-tonal{background:var(--brand-soft);color:var(--brand-dark)}
+.btn-ghost{background:transparent;color:var(--brand-dark)}
+.btn-outline{background:var(--surface);border:1.5px solid var(--line);color:var(--ink)}
+.btn-danger{background:var(--red-soft);color:var(--red)}
+.btn-block{width:100%}
+.btn-sm{padding:8px 14px;font-size:13px;border-radius:12px}
+.field{margin-bottom:14px}
+.field label{display:block;font-size:13px;font-weight:600;color:var(--muted);margin:0 0 7px 4px}
+.input,textarea.input{
+  width:100%;border:2px solid transparent;background:var(--fill);border-radius:16px;
+  padding:13px 16px;font:inherit;font-size:15px;color:var(--ink);outline:none;
+  transition:border-color .2s, background .2s, transform .35s var(--ease);
+}
+.input:focus{border-color:var(--brand);background:#fff}
+.input::placeholder{color:var(--faint)}
+textarea.input{resize:vertical;min-height:44px;max-height:120px}
+.row-flex{display:flex;gap:10px;align-items:stretch}
+.row-flex .input{flex:1;min-width:0}
+.link{color:var(--brand-dark);font-weight:600;cursor:pointer;text-decoration:none}
+.link:active{opacity:.6}
+.hint{font-size:13px;color:var(--muted)}
+.center{text-align:center}
+.mt{margin-top:16px}.mt-lg{margin-top:24px}
+/* ---------- line cards ---------- */
+.line-card{
+  display:flex;align-items:center;gap:14px;width:100%;text-align:left;cursor:pointer;
+  background:var(--surface);border:2px solid var(--line);border-radius:var(--r-lg);
+  padding:18px;box-shadow:var(--shadow-sm);font:inherit;color:var(--ink);
+  transition:transform .4s var(--ease), border-color .2s, box-shadow .2s;
+  animation:itemIn .55s var(--ease) both;
+}
+.line-card:hover{border-color:#EBC9B8}
+.line-card:active{transform:scale(.97)}
+.line-card.selected{border-color:var(--brand);background:var(--brand-tint)}
+.line-ico{
+  width:48px;height:48px;flex:none;border-radius:16px;background:var(--brand-soft);
+  display:flex;align-items:center;justify-content:center;color:var(--brand-dark);
+}
+.line-ico svg{width:24px;height:24px}
+.line-main{flex:1;min-width:0}
+.line-name{font-weight:700;font-size:16px}
+.line-desc{font-size:12.5px;color:var(--muted);word-break:break-all}
+.ping{font-size:13px;font-weight:700;color:var(--green);white-space:nowrap;text-align:right}
+.ping.bad{color:var(--red)}
+.ping small{display:block;font-size:11px;color:var(--faint);font-weight:500}
+.ping .spin{display:inline-block;animation:blink 1s infinite}
+@keyframes blink{0%,100%{opacity:.3}50%{opacity:1}}
+/* ---------- top bars ---------- */
+.topbar{
+  flex:none;display:flex;align-items:center;gap:10px;padding:14px 16px 10px;
+  background:var(--bg);z-index:5;
+}
+.topbar h2{font-size:21px;margin:0;flex:1;letter-spacing:.3px}
+.icon-btn{
+  width:40px;height:40px;flex:none;border-radius:14px;border:none;cursor:pointer;
+  background:var(--surface);color:var(--ink);display:flex;align-items:center;justify-content:center;
+  box-shadow:var(--shadow-sm);transition:transform .35s var(--ease), background .2s;font:inherit;
+}
+.icon-btn:active{transform:scale(.88)}
+.icon-btn svg{width:20px;height:20px}
+.ws-state{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
+.dot{width:9px;height:9px;border-radius:50%;background:#CFC4B2;flex:none;transition:background .3s}
+.dot.on{background:var(--green);box-shadow:0 0 0 3px rgba(63,164,106,.18)}
+.dot.off{background:var(--red)}
+/* ---------- lists ---------- */
+.list{padding:6px 14px 20px;display:flex;flex-direction:column;gap:8px}
+.row-item{
+  display:flex;align-items:center;gap:12px;background:var(--surface);
+  border:1px solid var(--line);border-radius:var(--r-md);padding:12px 14px;
+  cursor:pointer;transition:transform .35s var(--ease), background .2s;
+  animation:itemIn .5s var(--ease) both; text-align:left; width:100%; font:inherit; color:var(--ink);
+}
+.row-item:active{transform:scale(.975)}
+@keyframes itemIn{from{opacity:0;transform:translateY(16px) scale(.97)}to{opacity:1;transform:none}}
+.avatar{
+  width:46px;height:46px;flex:none;border-radius:50%;color:#fff;font-weight:700;font-size:18px;
+  display:flex;align-items:center;justify-content:center;position:relative;
+}
+.avatar .presence{
+  position:absolute;right:-1px;bottom:-1px;width:13px;height:13px;border-radius:50%;
+  background:#CFC4B2;border:2.5px solid var(--surface);
+}
+.avatar .presence.on{background:var(--green)}
+.row-main{flex:1;min-width:0}
+.row-title{font-weight:700;font-size:15.5px;display:flex;align-items:center;gap:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row-sub{font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.row-side{text-align:right;flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:5px}
+.row-time{font-size:11.5px;color:var(--faint)}
+.badge-official{
+  font-size:10.5px;font-weight:700;color:#fff;background:var(--brand);
+  padding:2px 7px;border-radius:8px;flex:none;
+}
+.unread{
+  min-width:20px;height:20px;padding:0 6px;border-radius:10px;background:var(--red);color:#fff;
+  font-size:11.5px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;
+  animation:popIn .45s var(--ease) both;
+}
+.empty{text-align:center;color:var(--muted);padding:44px 24px;font-size:14px;animation:riseIn .5s var(--ease) both}
+.empty .big{font-size:34px;margin-bottom:8px}
+.search-wrap{padding:2px 16px 10px}
+.section-title{font-size:13px;font-weight:700;color:var(--muted);margin:16px 4px 8px;letter-spacing:.4px}
+/* ---------- bottom nav ---------- */
+.bottom-nav{
+  flex:none;position:relative;background:var(--surface);border-top:1px solid var(--line);
+  padding:8px 10px calc(8px + env(safe-area-inset-bottom));
+}
+.nav-inner{position:relative;display:flex}
+.nav-indicator{
+  position:absolute;top:0;left:0;width:25%;height:100%;padding:0 4px;
+  transition:transform .5s var(--ease); pointer-events:none;
+}
+.nav-indicator i{display:block;height:100%;background:var(--brand-soft);border-radius:16px}
+.tab-btn{
+  flex:1;position:relative;z-index:1;border:none;background:transparent;cursor:pointer;font:inherit;
+  display:flex;flex-direction:column;align-items:center;gap:2px;padding:7px 0 5px;
+  color:var(--muted);font-size:12px;font-weight:600;border-radius:16px;
+  transition:color .25s, transform .35s var(--ease);
+}
+.tab-btn svg{width:23px;height:23px;transition:transform .45s var(--ease)}
+.tab-btn.active{color:var(--brand-dark)}
+.tab-btn.active svg{transform:translateY(-2px) scale(1.12)}
+.tab-btn:active{transform:scale(.92)}
+.tab-badge{
+  position:absolute;top:2px;right:calc(50% - 22px);min-width:17px;height:17px;padding:0 5px;
+  border-radius:9px;background:var(--red);color:#fff;font-size:10.5px;font-weight:700;
+  display:none;align-items:center;justify-content:center;
+}
+.tab-badge.show{display:inline-flex;animation:popIn .4s var(--ease) both}
+.panel{display:none;flex:1;min-height:0;flex-direction:column}
+.panel.active{display:flex;animation:viewIn .45s var(--ease) both}
+/* ---------- chat window ---------- */
+.chat-head{
+  flex:none;display:flex;align-items:center;gap:10px;padding:12px 14px;
+  background:var(--surface);border-bottom:1px solid var(--line);z-index:5;
+}
+.chat-head .titles{flex:1;min-width:0}
+.chat-head .t{font-weight:700;font-size:16.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat-head .s{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:5px}
+.msg-list{flex:1;min-height:0;overflow-y:auto;padding:16px 14px 10px;display:flex;flex-direction:column;gap:4px;-webkit-overflow-scrolling:touch}
+.msg-row{display:flex;gap:8px;align-items:flex-end;margin-top:8px}
+.msg-row.mine{flex-direction:row-reverse}
+.msg-avatar{width:32px;height:32px;border-radius:50%;color:#fff;font-weight:700;font-size:13px;display:flex;align-items:center;justify-content:center;flex:none}
+.msg-col{max-width:74%;display:flex;flex-direction:column}
+.msg-row.mine .msg-col{align-items:flex-end}
+.msg-sender{font-size:12px;color:var(--brand-dark);font-weight:600;margin:0 4px 3px}
+.bubble{
+  padding:10px 14px;border-radius:19px;font-size:15px;word-break:break-word;white-space:pre-wrap;
+  box-shadow:var(--shadow-sm);animation:bubbleIn .45s var(--ease) both;
+}
+.bubble.theirs{background:var(--surface);border:1px solid var(--line);border-bottom-left-radius:7px}
+.bubble.mine{background:linear-gradient(150deg,#E08A67,#D97757 60%,#C9663F);color:#fff;border-bottom-right-radius:7px}
+@keyframes bubbleIn{0%{opacity:0;transform:scale(.8) translateY(10px)}60%{opacity:1;transform:scale(1.05)}100%{transform:scale(1)}}
+.msg-time{font-size:10.5px;color:var(--faint);margin:3px 4px 0}
+.composer{
+  flex:none;display:flex;gap:9px;align-items:flex-end;padding:10px 14px calc(12px + env(safe-area-inset-bottom));
+  background:var(--surface);border-top:1px solid var(--line);
+}
+.composer .input{flex:1;border-radius:20px;padding:11px 16px}
+.send-btn{
+  width:46px;height:46px;flex:none;border-radius:50%;border:none;cursor:pointer;
+  background:var(--brand);color:#fff;display:flex;align-items:center;justify-content:center;
+  box-shadow:0 8px 18px rgba(217,119,87,.35);transition:transform .35s var(--ease), background .2s;
+}
+.send-btn:active{transform:scale(.86) rotate(-6deg)}
+.send-btn svg{width:21px;height:21px;margin-left:2px}
+.notice-bar{
+  flex:none;text-align:center;font-size:13px;color:var(--muted);
+  padding:12px 16px calc(14px + env(safe-area-inset-bottom));background:var(--surface);border-top:1px solid var(--line);
+}
+/* ---------- me ---------- */
+.me-head{display:flex;flex-direction:column;align-items:center;padding:26px 20px 6px;animation:riseIn .5s var(--ease) both}
+.me-head .avatar{width:84px;height:84px;font-size:34px;box-shadow:var(--shadow)}
+.kv{display:flex;justify-content:space-between;gap:14px;padding:11px 2px;border-bottom:1px solid var(--line);font-size:14.5px}
+.kv:last-child{border-bottom:none}
+.kv .k{color:var(--muted);flex:none}
+.kv .v{font-weight:600;text-align:right;word-break:break-all}
+/* ---------- sheets / modals ---------- */
+.sheet-wrap{position:absolute;inset:0;z-index:40;display:none}
+.sheet-wrap.open{display:block}
+.sheet-mask{position:absolute;inset:0;background:rgba(43,33,24,.42);animation:fadeIn .3s both}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+.sheet{
+  position:absolute;left:0;right:0;bottom:0;max-height:86%;overflow-y:auto;
+  background:var(--bg);border-radius:26px 26px 0 0;padding:14px 18px calc(22px + env(safe-area-inset-bottom));
+  animation:sheetIn .5s var(--ease) both; box-shadow:0 -12px 40px rgba(43,33,24,.18);
+}
+@keyframes sheetIn{from{transform:translateY(60px);opacity:.4}to{transform:none;opacity:1}}
+.sheet-grip{width:42px;height:5px;border-radius:3px;background:#E2D5C2;margin:2px auto 14px}
+.sheet h3{margin:0 0 14px;font-size:18px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.chip{
+  display:inline-flex;align-items:center;gap:6px;background:var(--brand-soft);color:var(--brand-dark);
+  border-radius:12px;padding:6px 8px 6px 12px;font-size:13px;font-weight:600;animation:popIn .35s var(--ease) both;
+}
+.chip button{border:none;background:rgba(190,90,59,.16);color:var(--brand-dark);width:19px;height:19px;border-radius:50%;cursor:pointer;font-size:12px;line-height:1}
+.mini-row{display:flex;align-items:center;gap:11px;padding:9px 10px;border-radius:14px;cursor:pointer;transition:background .15s, transform .3s var(--ease)}
+.mini-row:active{transform:scale(.98)}
+.mini-row:hover{background:var(--surface-soft)}
+.mini-row .avatar{width:38px;height:38px;font-size:15px}
+.check{
+  width:23px;height:23px;flex:none;border-radius:8px;border:2px solid #DFD2BE;background:#fff;
+  display:flex;align-items:center;justify-content:center;color:#fff;font-size:13px;transition:all .25s var(--ease);
+}
+.check.on{background:var(--brand);border-color:var(--brand);transform:scale(1.08)}
+/* ---------- toast ---------- */
+.toast{
+  position:absolute;top:calc(14px + env(safe-area-inset-top));left:50%;transform:translateX(-50%) translateY(-16px) scale(.92);
+  max-width:88%;background:#3A2C20;color:#FFF6EC;padding:11px 18px;border-radius:16px;font-size:14px;font-weight:600;
+  box-shadow:0 12px 30px rgba(43,33,24,.28);opacity:0;pointer-events:none;z-index:100;text-align:center;
+  transition:all .45s var(--ease);
+}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0) scale(1)}
+.toast.error{background:#A93226}
+.toast.ok{background:#2E7D52}
+@media (min-width:560px){ .app{border-left:1px solid var(--line);border-right:1px solid var(--line)} }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <!-- ============ 线路选择 ============ -->
+  <section class="view" id="viewLine">
+    <div class="scroll">
+      <div class="hero">
+        <div class="logo-badge">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+        </div>
+        <h1>欢迎回来</h1>
+        <p>先选一条线路，连上就开聊</p>
+      </div>
+      <div class="pad" style="display:flex;flex-direction:column;gap:12px">
+        <button class="line-card" id="lineCardS1" style="animation-delay:.1s">
+          <span class="line-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>
+          <span class="line-main">
+            <span class="line-name">沙盒一 · HTTPS 线路</span><br>
+            <span class="line-desc">realistic-fps.go.altare.global</span>
+          </span>
+          <span class="ping" id="pingS1"><span class="spin">测速中…</span></span>
+        </button>
+        <button class="line-card" id="lineCardS2" style="animation-delay:.22s">
+          <span class="line-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
+          <span class="line-main">
+            <span class="line-name">沙盒二 · 直连线路</span><br>
+            <span class="line-desc">sg-sgp06.altare.global:26100</span>
+          </span>
+          <span class="ping" id="pingS2"><span class="spin">测速中…</span></span>
+        </button>
+        <p class="hint center mt">延迟越低越顺滑，之后在「我的」里随时能换</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 登录 ============ -->
+  <section class="view" id="viewLogin">
+    <div class="scroll">
+      <div class="hero">
+        <div class="logo-badge">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+        </div>
+        <h1>登录</h1>
+        <p>当前线路：<span id="loginLineName">—</span> · <a class="link" id="linkLineFromLogin">切换</a></p>
+      </div>
+      <div class="pad">
+        <div class="card" style="animation:riseIn .55s var(--ease) .1s both">
+          <div class="field">
+            <label for="loginAccount">账号（用户名或邮箱）</label>
+            <input class="input" id="loginAccount" type="text" autocomplete="username" placeholder="输入用户名或邮箱">
+          </div>
+          <div class="field">
+            <label for="loginPassword">密码</label>
+            <input class="input" id="loginPassword" type="password" autocomplete="current-password" placeholder="输入密码">
+          </div>
+          <button class="btn btn-primary btn-block" id="btnLogin">登录</button>
+        </div>
+        <p class="center mt">还没有账号？<a class="link" id="linkGoRegister">去注册</a></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 注册 ============ -->
+  <section class="view" id="viewRegister">
+    <div class="scroll">
+      <div class="hero">
+        <div class="logo-badge">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg>
+        </div>
+        <h1>注册账号</h1>
+        <p>邮箱验证码注册，用户名定下来就不能改了</p>
+      </div>
+      <div class="pad">
+        <div class="card" style="animation:riseIn .55s var(--ease) .1s both">
+          <div class="field">
+            <label for="regEmail">邮箱</label>
+            <div class="row-flex">
+              <input class="input" id="regEmail" type="email" autocomplete="email" placeholder="you@example.com">
+              <button class="btn btn-tonal" id="btnSendCode" style="flex:none">发送验证码</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="regCode">验证码</label>
+            <input class="input" id="regCode" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="输入邮箱里的验证码">
+          </div>
+          <div class="field">
+            <label for="regUsername">用户名（唯一，不可修改）</label>
+            <input class="input" id="regUsername" type="text" autocomplete="username" placeholder="给自己起个用户名">
+          </div>
+          <div class="field">
+            <label for="regPassword">密码</label>
+            <input class="input" id="regPassword" type="password" autocomplete="new-password" placeholder="设置密码">
+          </div>
+          <button class="btn btn-primary btn-block" id="btnRegister">注册并登录</button>
+        </div>
+        <p class="center mt">已有账号？<a class="link" id="linkGoLogin">去登录</a></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 主界面 ============ -->
+  <section class="view" id="viewMain">
+    <!-- 聊天面板 -->
+    <div class="panel active" id="panelChats">
+      <div class="topbar">
+        <h2>聊天</h2>
+        <span class="ws-state"><span class="dot" id="wsDot"></span><span id="wsText">连接中</span></span>
+      </div>
+      <div class="scroll"><div class="list" id="chatList"></div></div>
+    </div>
+
+    <!-- 联系人面板 -->
+    <div class="panel" id="panelContacts">
+      <div class="topbar">
+        <h2>联系人</h2>
+        <button class="btn btn-tonal btn-sm" id="btnCreateGroup">建群聊</button>
+      </div>
+      <div class="search-wrap">
+        <input class="input" id="contactSearch" type="search" placeholder="按用户名搜索用户">
+      </div>
+      <div class="scroll"><div class="list" id="contactResults"></div></div>
+    </div>
+
+    <!-- 频道面板 -->
+    <div class="panel" id="panelChannels">
+      <div class="topbar">
+        <h2>频道</h2>
+        <button class="btn btn-tonal btn-sm" id="btnCreateChannel">建频道</button>
+      </div>
+      <div class="scroll"><div class="list" id="channelList"></div></div>
+    </div>
+
+    <!-- 我的面板 -->
+    <div class="panel" id="panelMe">
+      <div class="topbar"><h2>我的</h2></div>
+      <div class="scroll">
+        <div class="me-head">
+          <span class="avatar" id="meAvatar">?</span>
+          <div style="font-weight:700;font-size:19px;margin-top:12px" id="meNickShow">—</div>
+          <div class="hint" id="meUserShow">@—</div>
+        </div>
+        <div class="pad" style="padding-top:10px">
+          <div class="card">
+            <div class="field" style="margin-bottom:10px">
+              <label for="meNicknameInput">昵称（可修改）</label>
+              <div class="row-flex">
+                <input class="input" id="meNicknameInput" type="text" maxlength="30" placeholder="输入新昵称">
+                <button class="btn btn-primary" id="btnSaveNickname" style="flex:none">保存</button>
+              </div>
+            </div>
+            <div class="kv"><span class="k">用户名</span><span class="v" id="meUsername">—</span></div>
+            <div class="kv"><span class="k">邮箱</span><span class="v" id="meEmail">—</span></div>
+          </div>
+
+          <div class="section-title">线路切换</div>
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <button class="line-card" id="meLineS1">
+              <span class="line-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>
+              <span class="line-main"><span class="line-name">沙盒一 · HTTPS 线路</span><br><span class="line-desc" id="meLineS1State">realistic-fps.go.altare.global</span></span>
+              <span class="ping" id="mePingS1"><span class="spin">测速中…</span></span>
+            </button>
+            <button class="line-card" id="meLineS2">
+              <span class="line-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
+              <span class="line-main"><span class="line-name">沙盒二 · 直连线路</span><br><span class="line-desc" id="meLineS2State">sg-sgp06.altare.global:26100</span></span>
+              <span class="ping" id="mePingS2"><span class="spin">测速中…</span></span>
+            </button>
+          </div>
+
+          <button class="btn btn-danger btn-block mt-lg" id="btnLogout">退出登录</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 底部 Tab -->
+    <nav class="bottom-nav">
+      <div class="nav-inner">
+        <div class="nav-indicator" id="navIndicator"><i></i></div>
+        <button class="tab-btn active" data-tab="chats">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+          聊天<span class="tab-badge" id="tabBadgeChats"></span>
+        </button>
+        <button class="tab-btn" data-tab="contacts">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          联系人
+        </button>
+        <button class="tab-btn" data-tab="channels">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg>
+          频道
+        </button>
+        <button class="tab-btn" data-tab="me">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+          我的
+        </button>
+      </div>
+    </nav>
+  </section>
+
+  <!-- ============ 聊天窗口 ============ -->
+  <section class="view slide-in" id="viewChat">
+    <div class="chat-head">
+      <button class="icon-btn" id="btnBackChat" aria-label="返回">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+      </button>
+      <div class="titles">
+        <div class="t" id="chatTitle">—</div>
+        <div class="s" id="chatSub"></div>
+      </div>
+      <button class="btn btn-tonal btn-sm" id="btnMembers" style="display:none">成员</button>
+    </div>
+    <div class="msg-list" id="msgList"></div>
+    <div class="composer" id="composer">
+      <textarea class="input" id="msgInput" rows="1" placeholder="说点什么…"></textarea>
+      <button class="send-btn" id="btnSend" aria-label="发送">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3.4 20.4 21.8 12 3.4 3.6l-.01 6.53L14 12 3.39 13.87z"/></svg>
+      </button>
+    </div>
+    <div class="notice-bar" id="channelNotice" style="display:none">频道帖子由频道主发布，订阅后新帖会同步到这里</div>
+  </section>
+
+  <!-- ============ 建群聊 sheet ============ -->
+  <div class="sheet-wrap" id="sheetGroup">
+    <div class="sheet-mask" data-close="sheetGroup"></div>
+    <div class="sheet">
+      <div class="sheet-grip"></div>
+      <h3>建群聊</h3>
+      <div class="field">
+        <label for="groupName">群名称</label>
+        <input class="input" id="groupName" type="text" maxlength="40" placeholder="给群起个名字">
+      </div>
+      <div class="field">
+        <label for="groupSearch">添加成员（搜索用户名）</label>
+        <input class="input" id="groupSearch" type="search" placeholder="搜索并点选成员">
+      </div>
+      <div class="chips" id="groupSelected"></div>
+      <div id="groupSearchResults"></div>
+      <button class="btn btn-primary btn-block mt" id="btnDoCreateGroup">创建群聊</button>
+      <button class="btn btn-ghost btn-block" data-close="sheetGroup">取消</button>
+    </div>
+  </div>
+
+  <!-- ============ 群成员 sheet ============ -->
+  <div class="sheet-wrap" id="sheetMembers">
+    <div class="sheet-mask" data-close="sheetMembers"></div>
+    <div class="sheet">
+      <div class="sheet-grip"></div>
+      <h3 id="membersTitle">群成员</h3>
+      <div id="membersList"></div>
+      <div id="addMemberBox">
+        <div class="section-title">加人进群</div>
+        <input class="input" id="addSearch" type="search" placeholder="搜索用户名，点一下就拉进来">
+        <div id="addResults" style="margin-top:6px"></div>
+      </div>
+      <button class="btn btn-danger btn-block mt-lg" id="btnLeaveGroup" style="display:none">退出群聊</button>
+      <button class="btn btn-ghost btn-block" data-close="sheetMembers">关闭</button>
+    </div>
+  </div>
+
+  <!-- ============ 建频道 sheet ============ -->
+  <div class="sheet-wrap" id="sheetChannel">
+    <div class="sheet-mask" data-close="sheetChannel"></div>
+    <div class="sheet">
+      <div class="sheet-grip"></div>
+      <h3>建频道</h3>
+      <div class="field">
+        <label for="channelName">频道名称</label>
+        <input class="input" id="channelName" type="text" maxlength="40" placeholder="频道叫什么">
+      </div>
+      <div class="field">
+        <label for="channelDesc">简介</label>
+        <textarea class="input" id="channelDesc" rows="3" maxlength="200" placeholder="这个频道发什么内容"></textarea>
+      </div>
+      <button class="btn btn-primary btn-block" id="btnDoCreateChannel">创建频道</button>
+      <button class="btn btn-ghost btn-block" data-close="sheetChannel">取消</button>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+</div>
+<script>
+"use strict";
+/* ================= 线路与状态 ================= */
+var LINES = {
+  s1: { key: "s1", name: "沙盒一 · HTTPS 线路", base: "https://realistic-fps.go.altare.global" },
+  s2: { key: "s2", name: "沙盒二 · 直连线路", base: "http://sg-sgp06.altare.global:26100" }
+};
+var LS_LINE = "chat_line", LS_TOKEN = "chat_token", LS_USER = "chat_user";
+var state = {
+  line: localStorage.getItem(LS_LINE) || "",
+  token: localStorage.getItem(LS_TOKEN) || "",
+  me: null,
+  chats: [],
+  channels: [],
+  currentChat: null,      // {id, type, title, peerId, isOwner}
+  presence: {},           // userId(string) -> bool
+  ws: null,
+  wsAlive: false,
+  wsRetry: 0,
+  wsTimer: null,
+  seenMsgIds: {},
+  pendingMine: [],        // {tmpId, text, at}
+  groupPick: {},          // userId -> user
+  members: []
+};
+try { state.me = JSON.parse(localStorage.getItem(LS_USER) || "null"); } catch (e) { state.me = null; }
+
+function $(id) { return document.getElementById(id); }
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
+}
+function base() { return LINES[state.line] ? LINES[state.line].base : LINES.s1.base; }
+function wsBase() { return base().replace(/^http/, "ws"); }
+function sid(v) { return v == null ? "" : String(v); }
+
+/* ================= toast ================= */
+var toastTimer = null;
+function toast(msg, kind) {
+  var t = $("toast");
+  t.textContent = msg;
+  t.className = "toast show" + (kind ? " " + kind : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(function () { t.className = "toast" + (kind ? " " + kind : ""); }, 2600);
+}
+
+/* ================= API ================= */
+function api(path, opts) {
+  opts = opts || {};
+  var headers = { "Content-Type": "application/json" };
+  if (state.token) headers["Authorization"] = "Bearer " + state.token;
+  var init = { method: opts.method || "GET", headers: headers };
+  if (opts.body !== undefined) init.body = JSON.stringify(opts.body);
+  return fetch(base() + path, init).then(function (res) {
+    return res.text().then(function (txt) {
+      var data = null;
+      try { data = txt ? JSON.parse(txt) : {}; } catch (e) { data = {}; }
+      if (!res.ok || data.ok === false) {
+        var err = new Error(data.error || ("请求失败（" + res.status + "）"));
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    });
+  }, function () { throw new Error("网络连不上，检查一下线路或网络"); });
+}
+function asArray(data, keys) {
+  if (Array.isArray(data)) return data;
+  if (data && typeof data === "object") {
+    for (var i = 0; i < keys.length; i++) if (Array.isArray(data[keys[i]])) return data[keys[i]];
+  }
+  return [];
+}
+
+/* ================= 测速 ================= */
+function pingOnce(b) {
+  var t0 = performance.now();
+  return fetch(b + "/health", { cache: "no-store" }).then(function (res) {
+    if (!res.ok) throw new Error("bad");
+    return performance.now() - t0;
+  });
+}
+function pingLine(key) {
+  var b = LINES[key].base, times = [], i = 0;
+  function next() {
+    if (i >= 3) {
+      if (!times.length) return Promise.resolve(null);
+      times.sort(function (a, c) { return a - c; });
+      return Promise.resolve(Math.round(times[Math.floor(times.length / 2)]));
+    }
+    i++;
+    return pingOnce(b).then(function (ms) { times.push(ms); return next(); }, function () { return next(); });
+  }
+  return next();
+}
+function renderPing(el, ms) {
+  if (ms == null) { el.className = "ping bad"; el.innerHTML = "不可达<small>连不上</small>"; }
+  else { el.className = "ping"; el.innerHTML = ms + " ms<small>延迟</small>"; }
+}
+function pingBoth(map) {
+  ["s1", "s2"].forEach(function (k) {
+    var el = $(map[k]); if (!el) return;
+    el.className = "ping"; el.innerHTML = '<span class="spin">测速中…</span>';
+    pingLine(k).then(function (ms) { renderPing(el, ms); });
+  });
+}
+
+/* ================= 头像与时间 ================= */
+var AV_COLORS = ["#D97757", "#C97B4A", "#B4656F", "#7D8C5C", "#5B8C7B", "#6C7EB8", "#9A6FB5", "#C2554D", "#4E7FA0", "#A67C3D"];
+function colorFor(str) {
+  var h = 0, s = String(str || "?");
+  for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return AV_COLORS[h % AV_COLORS.length];
+}
+function firstChar(name) {
+  var s = String(name || "?").trim();
+  return s ? Array.from(s)[0] : "?";
+}
+function avatarHTML(name, userId, size) {
+  var dot = "";
+  if (userId != null && userId !== "") {
+    var on = state.presence[sid(userId)] === true;
+    dot = '<span class="presence' + (on ? " on" : "") + '"></span>';
+  }
+  return '<span class="avatar" style="background:' + colorFor(name) + (size ? ";width:" + size + "px;height:" + size + "px;font-size:" + Math.round(size * 0.42) + "px" : "") + '">' + esc(firstChar(name)) + dot + "</span>";
+}
+function parseTime(v) {
+  if (v == null || v === "") return null;
+  if (typeof v === "number") return v < 1e12 ? v * 1000 : v;
+  var t = Date.parse(v);
+  return isNaN(t) ? null : t;
+}
+function pad2(n) { return (n < 10 ? "0" : "") + n; }
+function fmtTime(v) {
+  var t = parseTime(v); if (t == null) return "";
+  var d = new Date(t), now = new Date();
+  var hm = pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  var sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  if (sameDay) return hm;
+  var y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (d.getFullYear() === y.getFullYear() && d.getMonth() === y.getMonth() && d.getDate() === y.getDate()) return "昨天 " + hm;
+  if (d.getFullYear() === now.getFullYear()) return (d.getMonth() + 1) + "月" + d.getDate() + "日 " + hm;
+  return d.getFullYear() + "年" + (d.getMonth() + 1) + "月" + d.getDate() + "日";
+}
+function fmtListTime(v) {
+  var t = parseTime(v); if (t == null) return "";
+  var d = new Date(t), now = new Date();
+  var sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  if (sameDay) return pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  var y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (d.getFullYear() === y.getFullYear() && d.getMonth() === y.getMonth() && d.getDate() === y.getDate()) return "昨天";
+  if (d.getFullYear() === now.getFullYear()) return (d.getMonth() + 1) + "/" + d.getDate();
+  return d.getFullYear() + "/" + (d.getMonth() + 1) + "/" + d.getDate();
+}
+
+/* ================= 视图切换 ================= */
+var VIEWS = ["viewLine", "viewLogin", "viewRegister", "viewMain", "viewChat"];
+function showView(id) {
+  VIEWS.forEach(function (v) { $(v).classList.toggle("active", v === id); });
+}
+var TABS = ["chats", "contacts", "channels", "me"];
+function switchTab(tab) {
+  TABS.forEach(function (t) {
+    $("panel" + t.charAt(0).toUpperCase() + t.slice(1)).classList.toggle("active", t === tab);
+  });
+  document.querySelectorAll(".tab-btn").forEach(function (b) {
+    b.classList.toggle("active", b.getAttribute("data-tab") === tab);
+  });
+  $("navIndicator").style.transform = "translateX(" + (TABS.indexOf(tab) * 100) + "%)";
+  if (tab === "me") { renderMe(); pingBoth({ s1: "mePingS1", s2: "mePingS2" }); }
+  if (tab === "channels") loadChannels();
+  if (tab === "chats") renderChats();
+}
+function openSheet(id) { $(id).classList.add("open"); }
+function closeSheet(id) { $(id).classList.remove("open"); }
+document.querySelectorAll("[data-close]").forEach(function (el) {
+  el.addEventListener("click", function () { closeSheet(el.getAttribute("data-close")); });
+});
+
+/* ================= 线路选择 ================= */
+function markLineCards() {
+  $("lineCardS1").classList.toggle("selected", state.line === "s1");
+  $("lineCardS2").classList.toggle("selected", state.line === "s2");
+  $("meLineS1").classList.toggle("selected", state.line === "s1");
+  $("meLineS2").classList.toggle("selected", state.line === "s2");
+  $("meLineS1State").textContent = state.line === "s1" ? "当前使用中" : "realistic-fps.go.altare.global";
+  $("meLineS2State").textContent = state.line === "s2" ? "当前使用中" : "sg-sgp06.altare.global:26100";
+  $("loginLineName").textContent = LINES[state.line] ? LINES[state.line].name : "未选择";
+}
+function chooseLine(key, fromMe) {
+  state.line = key;
+  localStorage.setItem(LS_LINE, key);
+  markLineCards();
+  if (fromMe) {
+    toast("已切换到" + LINES[key].name, "ok");
+    closeWS();
+    if (state.token) {
+      api("/api/me").then(function (data) {
+        state.me = data.user || data;
+        localStorage.setItem(LS_USER, JSON.stringify(state.me));
+        renderMe(); connectWS(); loadChats(); loadChannels();
+      }, function () {
+        doLogout(true);
+        toast("新线路需要重新登录", "error");
+      });
+    }
+  } else {
+    if (state.token && state.me) enterMain();
+    else showView("viewLogin");
+  }
+}
+$("lineCardS1").addEventListener("click", function () { chooseLine("s1", false); });
+$("lineCardS2").addEventListener("click", function () { chooseLine("s2", false); });
+$("meLineS1").addEventListener("click", function () { if (state.line !== "s1") chooseLine("s1", true); });
+$("meLineS2").addEventListener("click", function () { if (state.line !== "s2") chooseLine("s2", true); });
+$("linkLineFromLogin").addEventListener("click", function () {
+  showView("viewLine"); markLineCards(); pingBoth({ s1: "pingS1", s2: "pingS2" });
+});
+
+/* ================= 登录 / 注册 ================= */
+function saveAuth(data) {
+  state.token = data.token || "";
+  state.me = data.user || null;
+  localStorage.setItem(LS_TOKEN, state.token);
+  localStorage.setItem(LS_USER, JSON.stringify(state.me));
+}
+function setBusy(btn, busy, busyText) {
+  if (busy) { btn.dataset.old = btn.textContent; btn.textContent = busyText; btn.disabled = true; }
+  else { btn.textContent = btn.dataset.old || btn.textContent; btn.disabled = false; }
+}
+$("btnLogin").addEventListener("click", function () {
+  var account = $("loginAccount").value.trim();
+  var password = $("loginPassword").value;
+  if (!account) return toast("先填账号", "error");
+  if (!password) return toast("先填密码", "error");
+  var btn = $("btnLogin"); setBusy(btn, true, "登录中…");
+  api("/api/login", { method: "POST", body: { account: account, password: password } }).then(function (data) {
+    saveAuth(data);
+    toast("登录成功", "ok");
+    enterMain();
+  }, function (e) { toast(e.message, "error"); }).then(function () { setBusy(btn, false); });
+});
+$("loginPassword").addEventListener("keydown", function (e) { if (e.key === "Enter") $("btnLogin").click(); });
+$("linkGoRegister").addEventListener("click", function () { showView("viewRegister"); });
+$("linkGoLogin").addEventListener("click", function () { showView("viewLogin"); });
+
+var codeCountdown = 0, codeTimer = null;
+$("btnSendCode").addEventListener("click", function () {
+  var email = $("regEmail").value.trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return toast("邮箱格式不对", "error");
+  var btn = $("btnSendCode"); setBusy(btn, true, "发送中…");
+  api("/api/register/code", { method: "POST", body: { email: email } }).then(function () {
+    toast("验证码已发送，去邮箱看看", "ok");
+    codeCountdown = 60;
+    btn.disabled = true;
+    btn.textContent = codeCountdown + " 秒后重发";
+    clearInterval(codeTimer);
+    codeTimer = setInterval(function () {
+      codeCountdown--;
+      if (codeCountdown <= 0) { clearInterval(codeTimer); btn.disabled = false; btn.textContent = "发送验证码"; }
+      else btn.textContent = codeCountdown + " 秒后重发";
+    }, 1000);
+  }, function (e) { toast(e.message, "error"); btn.disabled = false; btn.textContent = "发送验证码"; });
+});
+$("btnRegister").addEventListener("click", function () {
+  var email = $("regEmail").value.trim();
+  var code = $("regCode").value.trim();
+  var username = $("regUsername").value.trim();
+  var password = $("regPassword").value;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return toast("邮箱格式不对", "error");
+  if (!code) return toast("先填验证码", "error");
+  if (!username) return toast("先填用户名", "error");
+  if (!password) return toast("先填密码", "error");
+  var btn = $("btnRegister"); setBusy(btn, true, "注册中…");
+  api("/api/register", { method: "POST", body: { email: email, code: code, username: username, password: password } }).then(function (data) {
+    saveAuth(data);
+    toast("注册成功，欢迎加入", "ok");
+    enterMain();
+  }, function (e) { toast(e.message, "error"); }).then(function () { setBusy(btn, false); });
+});
+
+/* ================= 进入主界面 ================= */
+function enterMain() {
+  showView("viewMain");
+  markLineCards();
+  renderMe();
+  switchTab("chats");
+  connectWS();
+  loadChats();
+  loadChannels();
+  if (!$("contactResults").innerHTML) renderContactHint();
+}
+function doLogout(silent) {
+  closeWS();
+  state.token = ""; state.me = null; state.chats = []; state.currentChat = null;
+  state.presence = {}; state.seenMsgIds = {}; state.pendingMine = [];
+  localStorage.removeItem(LS_TOKEN); localStorage.removeItem(LS_USER);
+  markLineCards();
+  showView("viewLogin");
+  if (!silent) toast("已退出登录", "ok");
+}
+$("btnLogout").addEventListener("click", function () { doLogout(false); });
+
+/* ================= 我的 ================= */
+function renderMe() {
+  if (!state.me) return;
+  var nick = state.me.nickname || state.me.username || "?";
+  var av = $("meAvatar");
+  av.textContent = firstChar(nick);
+  av.style.background = colorFor(nick);
+  $("meNickShow").textContent = nick;
+  $("meUserShow").textContent = "@" + (state.me.username || "");
+  $("meNicknameInput").value = state.me.nickname || "";
+  $("meUsername").textContent = state.me.username || "—";
+  $("meEmail").textContent = state.me.email || "—";
+  markLineCards();
+}
+$("btnSaveNickname").addEventListener("click", function () {
+  var nick = $("meNicknameInput").value.trim();
+  if (!nick) return toast("昵称不能为空", "error");
+  var btn = $("btnSaveNickname"); setBusy(btn, true, "保存中…");
+  api("/api/me/nickname", { method: "POST", body: { nickname: nick } }).then(function (data) {
+    if (data.user) state.me = data.user; else state.me.nickname = nick;
+    localStorage.setItem(LS_USER, JSON.stringify(state.me));
+    renderMe();
+    toast("昵称已更新", "ok");
+  }, function (e) { toast(e.message, "error"); }).then(function () { setBusy(btn, false); });
+});
+
+/* ================= 会话列表 ================= */
+function chatIdOf(c) { return sid(c.id != null ? c.id : c.chat_id); }
+function chatTypeOf(c) {
+  var id = chatIdOf(c);
+  if (id === "official" || c.type === "official") return "official";
+  if (c.type) return c.type;
+  if (id.indexOf("dm:") === 0) return "dm";
+  return "group";
+}
+function peerIdOf(c) {
+  if (c.peer_id != null) return sid(c.peer_id);
+  if (c.peer && c.peer.id != null) return sid(c.peer.id);
+  var id = chatIdOf(c);
+  if (id.indexOf("dm:") === 0 && state.me) {
+    var parts = id.split(":");
+    if (parts.length >= 3) return sid(parts[1]) === sid(state.me.id) ? parts[2] : parts[1];
+  }
+  return "";
+}
+function sortChats() {
+  state.chats.sort(function (a, b) {
+    var ao = chatTypeOf(a) === "official" ? 0 : 1;
+    var bo = chatTypeOf(b) === "official" ? 0 : 1;
+    if (ao !== bo) return ao - bo;
+    return (parseTime(b.last_at) || 0) - (parseTime(a.last_at) || 0);
+  });
+}
+function totalUnread() {
+  return state.chats.reduce(function (s, c) { return s + (Number(c.unread) || 0); }, 0);
+}
+function renderChats() {
+  sortChats();
+  var box = $("chatList");
+  var total = totalUnread();
+  var badge = $("tabBadgeChats");
+  badge.textContent = total > 99 ? "99+" : String(total);
+  badge.classList.toggle("show", total > 0);
+  if (!state.chats.length) {
+    box.innerHTML = '<div class="empty"><div class="big">💬</div>还没有会话<br>去「联系人」搜个朋友开聊吧</div>';
+    return;
+  }
+  box.innerHTML = state.chats.map(function (c, i) {
+    var type = chatTypeOf(c);
+    var title = c.title || c.name || "会话";
+    var unread = Number(c.unread) || 0;
+    var peer = type === "dm" ? peerIdOf(c) : "";
+    return '<button class="row-item" data-chat="' + esc(chatIdOf(c)) + '" style="animation-delay:' + (i * 45) + 'ms">' +
+      avatarHTML(title, peer || null) +
+      '<span class="row-main"><span class="row-title">' + esc(title) +
+      (type === "official" ? '<span class="badge-official">官方</span>' : "") + "</span>" +
+      '<span class="row-sub">' + esc(c.last_message || "暂无消息") + "</span></span>" +
+      '<span class="row-side"><span class="row-time">' + esc(fmtListTime(c.last_at)) + "</span>" +
+      (unread > 0 ? '<span class="unread">' + (unread > 99 ? "99+" : unread) + "</span>" : "") +
+      "</span></button>";
+  }).join("");
+  box.querySelectorAll("[data-chat]").forEach(function (el) {
+    el.addEventListener("click", function () {
+      var id = el.getAttribute("data-chat");
+      var c = state.chats.filter(function (x) { return chatIdOf(x) === id; })[0];
+      if (c) openChat({ id: id, type: chatTypeOf(c), title: c.title || c.name || "会话", peerId: peerIdOf(c) });
+    });
+  });
+}
+function loadChats() {
+  return api("/api/chats").then(function (data) {
+    state.chats = asArray(data, ["chats", "list"]);
+    renderChats();
+  }, function (e) { if (e.status !== 401) toast(e.message, "error"); });
+}
+
+/* ================= 聊天窗口 ================= */
+function openChat(chat) {
+  state.currentChat = chat;
+  state.seenMsgIds = {};
+  state.pendingMine = [];
+  $("chatTitle").textContent = chat.title;
+  var isGroupLike = chat.type === "group" || chat.type === "official";
+  $("btnMembers").style.display = isGroupLike ? "" : "none";
+  var isChannel = chat.type === "channel";
+  var canPost = !isChannel || chat.isOwner;
+  $("composer").style.display = canPost ? "" : "none";
+  $("channelNotice").style.display = canPost ? "none" : "";
+  $("msgInput").placeholder = isChannel ? "发布一条频道帖子…" : "说点什么…";
+  updateChatSub();
+  showView("viewChat");
+  $("msgList").innerHTML = '<div class="empty">加载中…</div>';
+  loadMessages(chat.id);
+  if (!isChannel) markRead(chat.id);
+  setTimeout(function () { $("msgInput").focus(); }, 350);
+}
+function updateChatSub() {
+  var c = state.currentChat; if (!c) return;
+  var sub = $("chatSub");
+  if (c.type === "dm") {
+    var on = state.presence[sid(c.peerId)] === true;
+    sub.innerHTML = '<span class="dot' + (on ? " on" : "") + '"></span>' + (on ? "在线" : "离线");
+  } else if (c.type === "official") sub.textContent = "官方群 · 所有人都在这里";
+  else if (c.type === "channel") sub.textContent = "频道";
+  else sub.textContent = "群聊";
+}
+$("btnBackChat").addEventListener("click", function () {
+  state.currentChat = null;
+  showView("viewMain");
+  renderChats();
+});
+function markRead(chatId) {
+  var c = state.chats.filter(function (x) { return chatIdOf(x) === sid(chatId); })[0];
+  if (c) { c.unread = 0; renderChats(); }
+  api("/api/chats/read", { method: "POST", body: { chat_id: chatId } }).catch(function () {});
+}
+function msgSenderId(m) { return sid(m.sender_id != null ? m.sender_id : (m.user_id != null ? m.user_id : m.from)); }
+function msgText(m) { return m.text != null ? m.text : (m.content != null ? m.content : ""); }
+function msgSenderName(m) { return m.sender_nickname || m.nickname || m.sender_name || m.username || ""; }
+function msgTime(m) { return m.created_at != null ? m.created_at : (m.ts != null ? m.ts : m.time); }
+function isMine(m) { return state.me && msgSenderId(m) === sid(state.me.id); }
+function messageHTML(m) {
+  var mine = isMine(m);
+  var c = state.currentChat;
+  var showName = !mine && c && (c.type === "group" || c.type === "official" || c.type === "channel");
+  var name = msgSenderName(m) || "用户";
+  var html = '<div class="msg-row' + (mine ? " mine" : "") + '">';
+  if (!mine) html += '<span class="msg-avatar" style="background:' + colorFor(name) + '">' + esc(firstChar(name)) + "</span>";
+  html += '<span class="msg-col">';
+  if (showName) html += '<span class="msg-sender">' + esc(name) + "</span>";
+  html += '<span class="bubble ' + (mine ? "mine" : "theirs") + '">' + esc(msgText(m)) + "</span>";
+  html += '<span class="msg-time">' + esc(fmtTime(msgTime(m))) + "</span>";
+  html += "</span></div>";
+  return html;
+}
+function scrollMsgs() {
+  var box = $("msgList");
+  box.scrollTop = box.scrollHeight;
+}
+function appendMessage(m, dedupe) {
+  var id = m.id != null ? sid(m.id) : "";
+  if (dedupe && id && state.seenMsgIds[id]) return false;
+  if (id) state.seenMsgIds[id] = true;
+  var box = $("msgList");
+  var empty = box.querySelector(".empty");
+  if (empty) box.innerHTML = "";
+  var tmp = document.createElement("div");
+  tmp.innerHTML = messageHTML(m);
+  box.appendChild(tmp.firstChild);
+  scrollMsgs();
+  return true;
+}
+function loadMessages(chatId) {
+  api("/api/messages?chat_id=" + encodeURIComponent(chatId) + "&limit=50").then(function (data) {
+    if (!state.currentChat || sid(state.currentChat.id) !== sid(chatId)) return;
+    var list = asArray(data, ["messages", "list"]);
+    list.sort(function (a, b) { return (parseTime(msgTime(a)) || 0) - (parseTime(msgTime(b)) || 0); });
+    var box = $("msgList");
+    if (!list.length) {
+      box.innerHTML = '<div class="empty"><div class="big">🌱</div>还没有消息，来打个招呼吧</div>';
+      return;
+    }
+    box.innerHTML = list.map(function (m) {
+      if (m.id != null) state.seenMsgIds[sid(m.id)] = true;
+      return messageHTML(m);
+    }).join("");
+    scrollMsgs();
+  }, function (e) {
+    $("msgList").innerHTML = '<div class="empty">消息加载失败：' + esc(e.message) + "</div>";
+  });
+}
+function sendCurrent() {
+  var c = state.currentChat; if (!c) return;
+  var input = $("msgInput");
+  var text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  input.style.height = "auto";
+  var tmpId = "tmp" + Date.now();
+  var optimistic = {
+    id: tmpId, chat_id: c.id, sender_id: state.me ? state.me.id : "",
+    sender_nickname: state.me ? (state.me.nickname || state.me.username) : "",
+    text: text, created_at: Date.now()
+  };
+  state.pendingMine.push({ tmpId: tmpId, text: text, at: Date.now() });
+  appendMessage(optimistic, false);
+  bumpChat(c.id, text, Date.now(), false);
+  if (state.wsAlive && state.ws) {
+    try { state.ws.send(JSON.stringify({ t: "send", chat_id: c.id, text: text })); return; } catch (e) { /* fallthrough */ }
+  }
+  api("/api/messages", { method: "POST", body: { chat_id: c.id, text: text } }).then(function (data) {
+    var m = data.message || data;
+    if (m && m.id != null) state.seenMsgIds[sid(m.id)] = true;
+    state.pendingMine = state.pendingMine.filter(function (p) { return p.tmpId !== tmpId; });
+  }, function (e) { toast("发送失败：" + e.message, "error"); });
+}
+$("btnSend").addEventListener("click", sendCurrent);
+$("msgInput").addEventListener("keydown", function (e) {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendCurrent(); }
+});
+$("msgInput").addEventListener("input", function () {
+  this.style.height = "auto";
+  this.style.height = Math.min(this.scrollHeight, 120) + "px";
+});
+function bumpChat(chatId, text, at, incUnread) {
+  var c = state.chats.filter(function (x) { return chatIdOf(x) === sid(chatId); })[0];
+  if (!c) { loadChats(); return; }
+  c.last_message = text;
+  c.last_at = at;
+  if (incUnread) c.unread = (Number(c.unread) || 0) + 1;
+  renderChats();
+}
+
+/* ================= WebSocket ================= */
+function setWsState(on, text) {
+  $("wsDot").className = "dot" + (on ? " on" : " off");
+  $("wsText").textContent = text;
+}
+function connectWS() {
+  if (!state.token || !state.line) return;
+  closeWS(true);
+  setWsState(false, "连接中");
+  var ws;
+  try { ws = new WebSocket(wsBase() + "/ws?token=" + encodeURIComponent(state.token)); }
+  catch (e) { scheduleReconnect(); return; }
+  state.ws = ws;
+  ws.onopen = function () {
+    state.wsAlive = true; state.wsRetry = 0;
+    setWsState(true, "已连接");
+  };
+  ws.onmessage = function (ev) {
+    var msg;
+    try { msg = JSON.parse(ev.data); } catch (e) { return; }
+    if (msg.t === "message") {
+      var m = msg.message || msg;
+      var chatId = sid(m.chat_id != null ? m.chat_id : (m.chatId != null ? m.chatId : ""));
+      var inCurrent = state.currentChat && sid(state.currentChat.id) === chatId;
+      if (inCurrent) {
+        var matched = false;
+        if (isMine(m)) {
+          for (var i = 0; i < state.pendingMine.length; i++) {
+            if (state.pendingMine[i].text === msgText(m) && Date.now() - state.pendingMine[i].at < 30000) {
+              if (m.id != null) state.seenMsgIds[sid(m.id)] = true;
+              state.pendingMine.splice(i, 1);
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (!matched) appendMessage(m, true);
+        if (state.currentChat.type !== "channel") markRead(chatId);
+        bumpChat(chatId, msgText(m), msgTime(m) || Date.now(), false);
+      } else {
+        bumpChat(chatId, msgText(m), msgTime(m) || Date.now(), true);
+      }
+    } else if (msg.t === "presence") {
+      var uid = sid(msg.user_id != null ? msg.user_id : msg.userId);
+      if (uid) {
+        state.presence[uid] = msg.online === true;
+        updateChatSub();
+        refreshPresenceDots();
+      }
+    }
+  };
+  ws.onclose = function () {
+    state.wsAlive = false;
+    if (state.ws === ws) state.ws = null;
+    if (state.token) { setWsState(false, "重连中"); scheduleReconnect(); }
+  };
+  ws.onerror = function () { try { ws.close(); } catch (e) {} };
+}
+function scheduleReconnect() {
+  clearTimeout(state.wsTimer);
+  var delay = Math.min(1000 * Math.pow(2, state.wsRetry), 12000);
+  state.wsRetry++;
+  state.wsTimer = setTimeout(connectWS, delay);
+}
+function closeWS(keepTimer) {
+  if (!keepTimer) clearTimeout(state.wsTimer);
+  if (state.ws) {
+    var ws = state.ws; state.ws = null;
+    ws.onclose = null; ws.onmessage = null;
+    try { ws.close(); } catch (e) {}
+  }
+  state.wsAlive = false;
+}
+function refreshPresenceDots() {
+  document.querySelectorAll("[data-presence]").forEach(function (el) {
+    var on = state.presence[el.getAttribute("data-presence")] === true;
+    el.classList.toggle("on", on);
+  });
+  renderChats();
+}
+
+/* ================= 联系人 ================= */
+function renderContactHint() {
+  $("contactResults").innerHTML = '<div class="empty"><div class="big">🔍</div>输入用户名搜索用户<br>点一下就能开私聊</div>';
+}
+function userRowHTML(u, extra) {
+  var nick = u.nickname || u.username || "?";
+  var on = state.presence[sid(u.id)] === true;
+  return '<button class="row-item" data-user="' + esc(sid(u.id)) + '">' +
+    '<span class="avatar" style="background:' + colorFor(nick) + '">' + esc(firstChar(nick)) +
+    '<span class="presence' + (on ? " on" : "") + '" data-presence="' + esc(sid(u.id)) + '"></span></span>' +
+    '<span class="row-main"><span class="row-title">' + esc(nick) + "</span>" +
+    '<span class="row-sub">@' + esc(u.username || "") + "</span></span>" + (extra || "") + "</button>";
+}
+function searchUsers(q) {
+  return api("/api/users/search?q=" + encodeURIComponent(q)).then(function (data) {
+    return asArray(data, ["users", "list"]);
+  });
+}
+var contactTimer = null;
+$("contactSearch").addEventListener("input", function () {
+  var q = this.value.trim();
+  clearTimeout(contactTimer);
+  if (!q) { renderContactHint(); return; }
+  contactTimer = setTimeout(function () {
+    searchUsers(q).then(function (users) {
+      var box = $("contactResults");
+      if (!users.length) { box.innerHTML = '<div class="empty">没找到这个用户</div>'; return; }
+      box.innerHTML = users.map(function (u, i) {
+        return userRowHTML(u).replace('class="row-item"', 'class="row-item" style="animation-delay:' + (i * 40) + 'ms"');
+      }).join("");
+      box.querySelectorAll("[data-user]").forEach(function (el) {
+        el.addEventListener("click", function () {
+          var uid = el.getAttribute("data-user");
+          var u = users.filter(function (x) { return sid(x.id) === uid; })[0];
+          startDM(u);
+        });
+      });
+    }, function (e) { toast(e.message, "error"); });
+  }, 300);
+});
+function startDM(u) {
+  if (!u) return;
+  api("/api/dm", { method: "POST", body: { user_id: u.id } }).then(function (data) {
+    var chatId = data.chat_id != null ? data.chat_id : (data.id != null ? data.id : (data.chat && data.chat.id));
+    if (chatId == null) return toast("私聊创建失败", "error");
+    openChat({ id: sid(chatId), type: "dm", title: u.nickname || u.username, peerId: sid(u.id) });
+    loadChats();
+  }, function (e) { toast(e.message, "error"); });
+}
+
+/* ================= 建群聊 ================= */
+$("btnCreateGroup").addEventListener("click", function () {
+  state.groupPick = {};
+  $("groupName").value = "";
+  $("groupSearch").value = "";
+  $("groupSearchResults").innerHTML = "";
+  renderGroupChips();
+  openSheet("sheetGroup");
+});
+function renderGroupChips() {
+  var box = $("groupSelected");
+  var picks = Object.keys(state.groupPick).map(function (k) { return state.groupPick[k]; });
+  box.innerHTML = picks.map(function (u) {
+    return '<span class="chip">' + esc(u.nickname || u.username) +
+      '<button data-unpick="' + esc(sid(u.id)) + '" aria-label="移除">×</button></span>';
+  }).join("");
+  box.querySelectorAll("[data-unpick]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      delete state.groupPick[b.getAttribute("data-unpick")];
+      renderGroupChips();
+      syncGroupChecks();
+    });
+  });
+}
+function syncGroupChecks() {
+  document.querySelectorAll("[data-pick]").forEach(function (el) {
+    var on = !!state.groupPick[el.getAttribute("data-pick")];
+    var chk = el.querySelector(".check");
+    if (chk) { chk.className = "check" + (on ? " on" : ""); chk.textContent = on ? "✓" : ""; }
+  });
+}
+var groupTimer = null;
+$("groupSearch").addEventListener("input", function () {
+  var q = this.value.trim();
+  clearTimeout(groupTimer);
+  if (!q) { $("groupSearchResults").innerHTML = ""; return; }
+  groupTimer = setTimeout(function () {
+    searchUsers(q).then(function (users) {
+      var box = $("groupSearchResults");
+      if (!users.length) { box.innerHTML = '<div class="empty" style="padding:16px">没找到这个用户</div>'; return; }
+      box.innerHTML = users.map(function (u) {
+        var nick = u.nickname || u.username || "?";
+        var on = !!state.groupPick[sid(u.id)];
+        return '<div class="mini-row" data-pick="' + esc(sid(u.id)) + '">' +
+          '<span class="avatar" style="background:' + colorFor(nick) + '">' + esc(firstChar(nick)) + "</span>" +
+          '<span class="row-main"><span class="row-title">' + esc(nick) + "</span>" +
+          '<span class="row-sub">@' + esc(u.username || "") + "</span></span>" +
+          '<span class="check' + (on ? " on" : "") + '">' + (on ? "✓" : "") + "</span></div>";
+      }).join("");
+      box.querySelectorAll("[data-pick]").forEach(function (el) {
+        el.addEventListener("click", function () {
+          var uid = el.getAttribute("data-pick");
+          var u = users.filter(function (x) { return sid(x.id) === uid; })[0];
+          if (state.groupPick[uid]) delete state.groupPick[uid]; else state.groupPick[uid] = u;
+          renderGroupChips();
+          syncGroupChecks();
+        });
+      });
+    }, function (e) { toast(e.message, "error"); });
+  }, 300);
+});
+$("btnDoCreateGroup").addEventListener("click", function () {
+  var name = $("groupName").value.trim();
+  if (!name) return toast("先给群起个名字", "error");
+  var btn = $("btnDoCreateGroup"); setBusy(btn, true, "创建中…");
+  api("/api/groups", { method: "POST", body: { name: name } }).then(function (data) {
+    var gid = data.id != null ? data.id : (data.group_id != null ? data.group_id : (data.group && data.group.id));
+    if (gid == null) throw new Error("群创建失败");
+    var picks = Object.keys(state.groupPick);
+    var chain = Promise.resolve();
+    picks.forEach(function (uid) {
+      chain = chain.then(function () {
+        return api("/api/groups/" + encodeURIComponent(gid) + "/members", { method: "POST", body: { user_id: state.groupPick[uid].id } }).catch(function () {});
+      });
+    });
+    return chain.then(function () { return gid; });
+  }).then(function (gid) {
+    closeSheet("sheetGroup");
+    toast("群聊建好了", "ok");
+    loadChats();
+    openChat({ id: sid(gid), type: "group", title: name });
+  }, function (e) { toast(e.message, "error"); }).then(function () { setBusy(btn, false); });
+});
+
+/* ================= 群成员 / 加人 / 退群 ================= */
+$("btnMembers").addEventListener("click", function () {
+  var c = state.currentChat; if (!c) return;
+  $("membersTitle").textContent = c.title + " · 成员";
+  $("membersList").innerHTML = '<div class="empty" style="padding:18px">加载中…</div>';
+  $("addSearch").value = "";
+  $("addResults").innerHTML = "";
+  var isOfficial = c.type === "official";
+  $("addMemberBox").style.display = isOfficial ? "none" : "";
+  $("btnLeaveGroup").style.display = isOfficial ? "none" : "";
+  openSheet("sheetMembers");
+  api("/api/groups/" + encodeURIComponent(c.id)).then(function (data) {
+    var g = data.group || data;
+    var members = asArray(g, ["members", "users"]);
+    if (!members.length && Array.isArray(data.members)) members = data.members;
+    state.members = members;
+    renderMembers();
+  }, function (e) {
+    $("membersList").innerHTML = '<div class="empty" style="padding:18px">成员加载失败：' + esc(e.message) + "</div>";
+  });
+});
+function renderMembers() {
+  var box = $("membersList");
+  if (!state.members.length) { box.innerHTML = '<div class="empty" style="padding:18px">暂无成员信息</div>'; return; }
+  box.innerHTML = state.members.map(function (u) {
+    var nick = u.nickname || u.username || "?";
+    var on = u.online === true || state.presence[sid(u.id)] === true;
+    if (u.online != null) state.presence[sid(u.id)] = u.online === true;
+    var meTag = state.me && sid(u.id) === sid(state.me.id) ? ' <span class="badge-official">我</span>' : "";
+    return '<div class="mini-row" style="cursor:default">' +
+      '<span class="avatar" style="background:' + colorFor(nick) + '">' + esc(firstChar(nick)) +
+      '<span class="presence' + (on ? " on" : "") + '" data-presence="' + esc(sid(u.id)) + '"></span></span>' +
+      '<span class="row-main"><span class="row-title">' + esc(nick) + meTag + "</span>" +
+      '<span class="row-sub">@' + esc(u.username || "") + (on ? " · 在线" : " · 离线") + "</span></span></div>";
+  }).join("");
+}
+var addTimer = null;
+$("addSearch").addEventListener("input", function () {
+  var q = this.value.trim();
+  clearTimeout(addTimer);
+  if (!q) { $("addResults").innerHTML = ""; return; }
+  addTimer = setTimeout(function () {
+    searchUsers(q).then(function (users) {
+      var box = $("addResults");
+      var memberIds = {};
+      state.members.forEach(function (m) { memberIds[sid(m.id)] = true; });
+      var cand = users.filter(function (u) { return !memberIds[sid(u.id)]; });
+      if (!cand.length) { box.innerHTML = '<div class="empty" style="padding:14px">没有可添加的用户</div>'; return; }
+      box.innerHTML = cand.map(function (u) {
+        var nick = u.nickname || u.username || "?";
+        return '<div class="mini-row" data-add="' + esc(sid(u.id)) + '">' +
+          '<span class="avatar" style="background:' + colorFor(nick) + '">' + esc(firstChar(nick)) + "</span>" +
+          '<span class="row-main"><span class="row-title">' + esc(nick) + "</span>" +
+          '<span class="row-sub">@' + esc(u.username || "") + '</span></span>' +
+          '<span class="btn btn-tonal btn-sm">拉进群</span></div>';
+      }).join("");
+      box.querySelectorAll("[data-add]").forEach(function (el) {
+        el.addEventListener("click", function () {
+          var uid = el.getAttribute("data-add");
+          var u = cand.filter(function (x) { return sid(x.id) === uid; })[0];
+          var c = state.currentChat; if (!c) return;
+          api("/api/groups/" + encodeURIComponent(c.id) + "/members", { method: "POST", body: { user_id: u.id } }).then(function () {
+            toast("已把 " + (u.nickname || u.username) + " 拉进群", "ok");
+            state.members.push(u);
+            renderMembers();
+            el.remove();
+          }, function (e) { toast(e.message, "error"); });
+        });
+      });
+    }, function (e) { toast(e.message, "error"); });
+  }, 300);
+});
+$("btnLeaveGroup").addEventListener("click", function () {
+  var c = state.currentChat; if (!c) return;
+  api("/api/groups/" + encodeURIComponent(c.id) + "/leave", { method: "POST", body: {} }).then(function () {
+    closeSheet("sheetMembers");
+    toast("已退出群聊", "ok");
+    state.currentChat = null;
+    showView("viewMain");
+    loadChats();
+  }, function (e) { toast(e.message, "error"); });
+});
+
+/* ================= 频道 ================= */
+function channelSubs(ch) { return Number(ch.subscribers != null ? ch.subscribers : (ch.subscriber_count != null ? ch.subscriber_count : (ch.subs != null ? ch.subs : 0))) || 0; }
+function channelSubbed(ch) { return ch.subscribed === true || ch.is_subscribed === true; }
+function channelOwner(ch) {
+  if (ch.is_owner === true) return true;
+  var oid = ch.owner_id != null ? ch.owner_id : ch.owner;
+  return state.me && oid != null && sid(oid) === sid(state.me.id);
+}
+function loadChannels() {
+  return api("/api/channels").then(function (data) {
+    state.channels = asArray(data, ["channels", "list"]);
+    renderChannels();
+  }, function (e) { if (e.status !== 401) toast(e.message, "error"); });
+}
+function renderChannels() {
+  var box = $("channelList");
+  if (!state.channels.length) {
+    box.innerHTML = '<div class="empty"><div class="big">📣</div>还没有频道<br>点右上角建一个吧</div>';
+    return;
+  }
+  box.innerHTML = state.channels.map(function (ch, i) {
+    var subbed = channelSubbed(ch);
+    var mine = channelOwner(ch);
+    return '<div class="row-item" data-channel="' + esc(sid(ch.id)) + '" style="animation-delay:' + (i * 45) + 'ms;cursor:pointer">' +
+      avatarHTML(ch.name || "频", null) +
+      '<span class="row-main"><span class="row-title">' + esc(ch.name || "频道") +
+      (mine ? '<span class="badge-official">我的</span>' : "") + "</span>" +
+      '<span class="row-sub">' + esc(ch.desc || ch.description || "暂无简介") + " · " + channelSubs(ch) + " 人订阅</span></span>" +
+      '<button class="btn ' + (subbed ? "btn-outline" : "btn-primary") + ' btn-sm" data-sub="' + esc(sid(ch.id)) + '">' + (subbed ? "已订阅" : "订阅") + "</button></div>";
+  }).join("");
+  box.querySelectorAll("[data-channel]").forEach(function (el) {
+    el.addEventListener("click", function (e) {
+      if (e.target.closest("[data-sub]")) return;
+      var id = el.getAttribute("data-channel");
+      var ch = state.channels.filter(function (x) { return sid(x.id) === id; })[0];
+      if (ch) openChat({ id: id, type: "channel", title: ch.name || "频道", isOwner: channelOwner(ch) });
+    });
+  });
+  box.querySelectorAll("[data-sub]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var id = btn.getAttribute("data-sub");
+      var ch = state.channels.filter(function (x) { return sid(x.id) === id; })[0];
+      if (!ch) return;
+      var subbed = channelSubbed(ch);
+      btn.disabled = true;
+      api("/api/channels/" + encodeURIComponent(id) + (subbed ? "/unsubscribe" : "/subscribe"), { method: "POST", body: {} }).then(function () {
+        toast(subbed ? "已退订" : "订阅成功", "ok");
+        loadChannels();
+      }, function (e) { toast(e.message, "error"); btn.disabled = false; });
+    });
+  });
+}
+$("btnCreateChannel").addEventListener("click", function () {
+  $("channelName").value = "";
+  $("channelDesc").value = "";
+  openSheet("sheetChannel");
+});
+$("btnDoCreateChannel").addEventListener("click", function () {
+  var name = $("channelName").value.trim();
+  var desc = $("channelDesc").value.trim();
+  if (!name) return toast("先给频道起个名字", "error");
+  var btn = $("btnDoCreateChannel"); setBusy(btn, true, "创建中…");
+  api("/api/channels", { method: "POST", body: { name: name, desc: desc } }).then(function () {
+    closeSheet("sheetChannel");
+    toast("频道建好了", "ok");
+    loadChannels();
+  }, function (e) { toast(e.message, "error"); }).then(function () { setBusy(btn, false); });
+});
+
+/* ================= Tab 绑定与初始化 ================= */
+document.querySelectorAll(".tab-btn").forEach(function (b) {
+  b.addEventListener("click", function () { switchTab(b.getAttribute("data-tab")); });
+});
+(function init() {
+  markLineCards();
+  renderContactHint();
+  if (!state.line) {
+    showView("viewLine");
+    pingBoth({ s1: "pingS1", s2: "pingS2" });
+    return;
+  }
+  if (state.token) {
+    api("/api/me").then(function (data) {
+      state.me = data.user || data;
+      localStorage.setItem(LS_USER, JSON.stringify(state.me));
+      enterMain();
+    }, function () {
+      state.token = ""; state.me = null;
+      localStorage.removeItem(LS_TOKEN); localStorage.removeItem(LS_USER);
+      showView("viewLogin");
+    });
+  } else {
+    showView("viewLogin");
+  }
+})();
+</script>
+</body>
+</html>

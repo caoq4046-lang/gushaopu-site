@@ -1,4 +1,4 @@
-// STEEL FRONTLINE(钢铁前线)联机服务端 v3.3.1:单文件、只用 Go 标准库。
+// STEEL FRONTLINE(钢铁前线)联机服务端 v3.3.2:单文件、只用 Go 标准库。
 //
 // 部署目标:Altare(Go 1.25,go run 启动),监听 0.0.0.0:$PORT(缺省 26100)。
 // 协议 v3:WebSocket(RFC 6455 手写实现,见文件后半部分)+ JSON 文本帧。
@@ -2748,7 +2748,8 @@ const (
 	maxConcurrentConnsIP = 64
 	adminLoginMaxFails   = 5
 	adminLoginLockout    = 15 * time.Minute
-	wsJoinTimeout        = 30 * time.Second // 未 join 连接超时踢掉
+	wsJoinTimeout        = 30 * time.Second // 未 join 连接超时踢掉(captcha 消息刷新此计时)
+	wsCaptchaMaxFrame    = 60000            // WS 滑块挑战单帧上限,超限分两帧发
 	wsMsgRatePerSec      = 60.0             // 单连接消息令牌桶补充速率(正常约 10-20/s)
 	wsMsgBurst           = 120.0
 	wsMaxRateViolations  = 300 // 超频累计过多断开
@@ -3080,6 +3081,17 @@ func (g *Game) playerCount() int {
 //        容差 ±0.03。成功 -> {ok:true, token};失败 -> {ok:false, error}。
 //        挑战 2 分钟过期,失败 3 次作废,成功即作废(重放拒绝);
 //        token 一次性、5 分钟过期、绑定 purpose(join/admin 不互通)。
+//   WS 通道(v3.3.2,网页 HTTP 不可靠时游戏客户端走此路,仅 join 用途):
+//        客户端发 {t:"captcha_request",purpose:"join"}
+//          -> {t:"captcha_challenge",id,bg_png_b64,piece_png_b64,...}
+//             (超 wsCaptchaMaxFrame 时分 captcha_challenge_bg +
+//              captcha_challenge_piece 两帧,客户端拼齐再显示)
+//        客户端发 {t:"captcha_verify",captcha_id,x}
+//          -> {t:"captcha_result",ok:true,token} / {ok:false,error}
+//        WS 校验成功即标记本连接 captchaOK,后续 join/组队不再消费
+//        token(token 仍签发,供断线重连回退;join 时若带 token 会烧掉)。
+//        未 join 连接可发 captcha 消息,且每条 captcha 消息刷新
+//        wsJoinTimeout 计时,保证拖动窗口充足。
 // ---------------------------------------------------------------------------
 
 const (
@@ -3496,7 +3508,7 @@ type statusResponse struct {
 
 func (s *Server) buildStatus(full bool) statusResponse {
 	resp := statusResponse{
-		OK: true, Server: "STEEL FRONTLINE", Version: "3.3.1",
+		OK: true, Server: "STEEL FRONTLINE", Version: "3.3.2",
 		Protocol: protocolVersion, StartedAt: s.startedAt.Unix(),
 		UptimeSec: int64(time.Since(s.startedAt).Seconds()), Authenticated: full,
 	}
@@ -4521,6 +4533,8 @@ type clientMsg struct {
 	Mode         string          `json:"mode"`          // join 模式:extraction|team5v5|survival|battleroyale
 	Map          string          `json:"map"`           // join 请求地图:warehouse|port|mountain|city|desert|snow|jungle(空=warehouse)
 	CaptchaToken string          `json:"captcha_token"` // join 滑块验证码 token(purpose=join,一次性)
+	Purpose      string          `json:"purpose"`       // captcha_request 用途(WS 通道仅 join)
+	CaptchaID    string          `json:"captcha_id"`    // captcha_verify 挑战 id(避开 loot 的 id 字段)
 	Version      int             `json:"version"`       // join 协议版本(v3)
 	Code         string          `json:"code"`          // party_join 队伍码
 	Ready        *bool           `json:"ready"`         // party_ready 准备状态
@@ -4595,6 +4609,64 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		})
 		_ = c.writeFrame(opText, data)
 	}
+	// sendCaptchaResult 回 WS 滑块校验结果(经发送队列,不关连接)
+	sendCaptchaResult := func(ok bool, token, errMsg string) {
+		m := map[string]any{"t": "captcha_result", "type": "captcha_result", "ok": ok}
+		if token != "" {
+			m["token"] = token
+		}
+		if errMsg != "" {
+			m["error"] = errMsg
+		}
+		data, _ := json.Marshal(m)
+		select {
+		case c.send <- data:
+		case <-c.done:
+		default:
+		}
+	}
+	// sendCaptchaChallenge 下发 WS 滑块挑战:单帧装得下直接发,超限分两帧
+	sendCaptchaChallenge := func(resp map[string]any) {
+		resp["t"] = "captcha_challenge"
+		resp["type"] = "captcha_challenge"
+		data, _ := json.Marshal(resp)
+		if len(data) <= wsCaptchaMaxFrame {
+			select {
+			case c.send <- data:
+			case <-c.done:
+			default:
+			}
+			return
+		}
+		bgMsg := map[string]any{
+			"t": "captcha_challenge_bg", "type": "captcha_challenge_bg",
+			"ok": true, "id": resp["id"], "bg_png_b64": resp["bg_png_b64"],
+			"piece_y": resp["piece_y"], "width": resp["width"],
+			"height": resp["height"], "piece_width": resp["piece_width"],
+			"piece_height": resp["piece_height"],
+		}
+		if gapX, has := resp["gap_x"]; has {
+			bgMsg["gap_x"] = gapX
+		}
+		pieceMsg := map[string]any{
+			"t": "captcha_challenge_piece", "type": "captcha_challenge_piece",
+			"id": resp["id"], "piece_png_b64": resp["piece_png_b64"],
+		}
+		bgData, _ := json.Marshal(bgMsg)
+		pieceData, _ := json.Marshal(pieceMsg)
+		select {
+		case c.send <- bgData:
+		case <-c.done:
+			return
+		default:
+			return
+		}
+		select {
+		case c.send <- pieceData:
+		case <-c.done:
+		default:
+		}
+	}
 
 	for {
 		opcode, raw, err := c.readMessage()
@@ -4635,6 +4707,44 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		switch msg.T {
+		case "captcha_request":
+			// WS 滑块通道:未 join 连接可拉挑战(仅 join 用途),刷新 join 计时
+			joinDeadline = now.Add(wsJoinTimeout)
+			if joined {
+				continue
+			}
+			if msg.Purpose != "" && msg.Purpose != captchaPurposeJoin {
+				sendCaptchaResult(false, "", "purpose 须为 join")
+				continue
+			}
+			if !s.allowRate("captcha", clientIP(r), 30, 0.5) {
+				sendCaptchaResult(false, "", "验证码请求过于频繁,请稍后再试")
+				continue
+			}
+			resp, err := s.newCaptchaChallenge(captchaPurposeJoin)
+			if err != nil {
+				sendCaptchaResult(false, "", "验证码请求过于频繁,请稍后再试")
+				continue
+			}
+			sendCaptchaChallenge(resp)
+		case "captcha_verify":
+			joinDeadline = now.Add(wsJoinTimeout)
+			if joined {
+				continue
+			}
+			if msg.CaptchaID == "" || msg.X < 0 || msg.X > 1 {
+				sendCaptchaResult(false, "", "验证码参数错误")
+				continue
+			}
+			tok, ok := s.verifyCaptcha(msg.CaptchaID, msg.X)
+			if !ok {
+				sendCaptchaResult(false, "", "验证码不正确或已过期,请重试")
+				continue
+			}
+			// 本连接已过滑块:后续 join/组队直接放行;token 仍回给客户端
+			// 作断线重连回退,join 携带时会烧掉防重放
+			c.setCaptchaOK()
+			sendCaptchaResult(true, tok, "")
 		case "join":
 			if joined {
 				continue
@@ -4663,6 +4773,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				log.Printf("验证码无效,拒绝加入 (%s)", r.RemoteAddr)
 				sendError("bad_captcha", "滑块验证无效或已过期，请重新验证")
 				return
+			}
+			if captchaOK && msg.CaptchaToken != "" {
+				// WS 滑块已放行本连接:烧掉随 join 带来的 token 防重放
+				s.consumeCaptchaToken(msg.CaptchaToken, captchaPurposeJoin)
 			}
 			c.setCaptchaOK()
 			// 按负载分配沙盒(同模式已有人的优先,其余最闲,满员扩容)
@@ -4739,6 +4853,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				!s.allowRate("party_join", clientIP(r), 8, 0.2) {
 				sendPartyError(c, "party_rate", "尝试过于频繁，请稍后再试")
 				continue
+			}
+			if captchaOK && msg.CaptchaToken != "" {
+				// WS 滑块已放行本连接:烧掉随组队带来的 token 防重放
+				s.consumeCaptchaToken(msg.CaptchaToken, captchaPurposeJoin)
 			}
 			name := cleanName(msg.Name)
 			if msg.T == "party_create" {
@@ -5181,7 +5299,7 @@ func main() {
 		MaxHeaderBytes:    16 << 10,
 		// 不设 WriteTimeout:35MB wasm 慢网下载不能被掐断;慢连接由并发上限兜底
 	}
-	log.Printf("STEEL FRONTLINE 服务端 v3.3.1 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,联机无密码+滑块验证,沙盒 %d/%d,繁忙阈值 %.0f)", port, protocolVersion, len(srv.sandboxSnapshot()), maxSandboxes, srv.busyThreshold)
+	log.Printf("STEEL FRONTLINE 服务端 v3.3.2 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,联机无密码+滑块验证,沙盒 %d/%d,繁忙阈值 %.0f)", port, protocolVersion, len(srv.sandboxSnapshot()), maxSandboxes, srv.busyThreshold)
 	log.Printf("房间:%s / %s(5v5 先到 %d 分) / %s(波次进攻);地图 warehouse/port/mountain 空房首人定图,snapshot 10Hz;web/ 存在时托管网页版",
 		modeExtraction, modeTeam5v5, targetScore, modeSurvival)
 	log.Fatal(httpServer.ListenAndServe())

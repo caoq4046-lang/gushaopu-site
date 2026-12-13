@@ -2101,38 +2101,46 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 // WebSocket:连接枢纽
 // ---------------------------------------------------------------------------
 
+// pushConn 是可推送连接的统一接口(WebSocket 与 TCP 协议连接共用 hub)。
+type pushConn interface {
+	enqueue([]byte)
+	enqueueJSON(v any)
+	shutdown()
+	getUserID() int64
+}
+
 type hub struct {
 	mu    sync.Mutex
-	conns map[int64]map[*wsConn]bool // userID -> 连接集合
+	conns map[int64]map[pushConn]bool // userID -> 连接集合
 }
 
 func newHub() *hub {
-	return &hub{conns: make(map[int64]map[*wsConn]bool)}
+	return &hub{conns: make(map[int64]map[pushConn]bool)}
 }
 
-func (h *hub) add(c *wsConn) (first bool) {
+func (h *hub) add(c pushConn) (first bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	set, ok := h.conns[c.userID]
+	set, ok := h.conns[c.getUserID()]
 	if !ok {
-		set = make(map[*wsConn]bool)
-		h.conns[c.userID] = set
+		set = make(map[pushConn]bool)
+		h.conns[c.getUserID()] = set
 	}
 	first = len(set) == 0
 	set[c] = true
 	return first
 }
 
-func (h *hub) remove(c *wsConn) (last bool) {
+func (h *hub) remove(c pushConn) (last bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	set, ok := h.conns[c.userID]
+	set, ok := h.conns[c.getUserID()]
 	if !ok {
 		return false
 	}
 	delete(set, c)
 	if len(set) == 0 {
-		delete(h.conns, c.userID)
+		delete(h.conns, c.getUserID())
 		return true
 	}
 	return false
@@ -2167,7 +2175,7 @@ func (h *hub) broadcast(userIDs []int64, payload any) {
 		return
 	}
 	h.mu.Lock()
-	var targets []*wsConn
+	var targets []pushConn
 	for _, id := range userIDs {
 		for c := range h.conns[id] {
 			targets = append(targets, c)
@@ -2186,7 +2194,7 @@ func (h *hub) broadcastAll(payload any) {
 
 func (h *hub) closeUser(userID int64) {
 	h.mu.Lock()
-	var targets []*wsConn
+	var targets []pushConn
 	for c := range h.conns[userID] {
 		targets = append(targets, c)
 	}
@@ -2239,6 +2247,15 @@ func (s *Server) wsReadLoop(conn *wsConn, user *User) {
 		if err != nil {
 			return
 		}
+		if !s.handleClientCtl(conn, user, payload) {
+			return
+		}
+	}
+}
+
+// handleClientCtl 处理客户端控制消息(send/read/ping),与 WS/TCP 共用;返回 false 表示应断开连接。
+func (s *Server) handleClientCtl(conn pushConn, user *User, payload []byte) bool {
+	{
 		var msg struct {
 			T        string `json:"t"`
 			ChatID   string `json:"chat_id"`
@@ -2249,7 +2266,7 @@ func (s *Server) wsReadLoop(conn *wsConn, user *User) {
 			FileSize int64  `json:"file_size"`
 		}
 		if err := json.Unmarshal(payload, &msg); err != nil {
-			continue
+			return true
 		}
 		switch msg.T {
 		case "send":
@@ -2265,7 +2282,7 @@ func (s *Server) wsReadLoop(conn *wsConn, user *User) {
 			s.mu.Unlock()
 			if banned {
 				conn.enqueueJSON(map[string]any{"t": "error", "error": "账号已被封禁"})
-				return
+				return false
 			}
 			_, status, errMsg := s.sendMessageMedia(user, msg.ChatID, msg.Text, msg.Type, msg.URL, msg.FileName, msg.FileSize)
 			if status != http.StatusOK {
@@ -2282,6 +2299,7 @@ func (s *Server) wsReadLoop(conn *wsConn, user *User) {
 		case "ping":
 			conn.enqueueJSON(map[string]any{"t": "pong"})
 		}
+		return true
 	}
 }
 
@@ -2345,6 +2363,8 @@ func (c *wsConn) enqueueJSON(v any) {
 		c.enqueue(data)
 	}
 }
+
+func (c *wsConn) getUserID() int64 { return c.userID }
 
 // writeFrame 写一个 FIN 帧(服务端不掩码),带写超时。
 func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
@@ -2566,13 +2586,16 @@ func main() {
 	}
 	log.Printf("聊天服务端启动:监听 0.0.0.0:%d,数据文件 %s", port, dataPath)
 	log.Printf("TLS 证书 SHA-256 指纹: %s", fp)
-	log.Fatal(httpSrv.Serve(&muxListener{Listener: ln, cert: cert}))
+	log.Fatal(httpSrv.Serve(&muxListener{Listener: ln, cert: cert, srv: srv, handler: handler}))
 }
 
-// muxListener 在同一端口分流 TLS 与明文:首字节 0x16(TLS ClientHello)走 TLS,其余按明文 HTTP。
+// muxListener 在同一端口分流:首字节 0x16 走 TLS;TLS 内按 ALPN 分流
+// (chat-tcp/1 → TCP 协议连接,其余 → HTTPS);明文按 HTTP(仅探活放行)。
 type muxListener struct {
 	net.Listener
-	cert *tls.Certificate
+	cert    *tls.Certificate
+	srv     *Server
+	handler http.Handler
 }
 
 func (m *muxListener) Accept() (net.Conn, error) {
@@ -2588,12 +2611,221 @@ func (m *muxListener) Accept() (net.Conn, error) {
 			continue
 		}
 		pc := &peekConn{Conn: c, r: br}
-		if b[0] == 0x16 {
-			return tls.Server(pc, &tls.Config{Certificates: []tls.Certificate{*m.cert}, MinVersion: tls.VersionTLS12}), nil
+		if b[0] != 0x16 {
+			return pc, nil
 		}
-		return pc, nil
+		tc := tls.Server(pc, &tls.Config{
+			Certificates: []tls.Certificate{*m.cert},
+			MinVersion:   tls.VersionTLS12,
+			NextProtos:   []string{"chat-tcp/1", "http/1.1"},
+		})
+		c.SetDeadline(time.Now().Add(10 * time.Second))
+		if err := tc.Handshake(); err != nil {
+			c.Close()
+			continue
+		}
+		c.SetDeadline(time.Time{})
+		if tc.ConnectionState().NegotiatedProtocol == "chat-tcp/1" {
+			go m.srv.handleTCPConn(tc, m.handler)
+			continue
+		}
+		return tc, nil
 	}
 }
+
+// ---------------------------------------------------------------------------
+// TCP 协议(ALPN chat-tcp/1):长度前缀帧,请求语义与 HTTP API 一致,见 TCP-PROTOCOL.md
+// ---------------------------------------------------------------------------
+
+const tcpMaxFrame = 40 << 20
+
+type tcpConn struct {
+	nc     net.Conn
+	send   chan []byte
+	done   chan struct{}
+	once   sync.Once
+	wmu    sync.Mutex
+	userID int64
+	user   *User
+}
+
+func (c *tcpConn) getUserID() int64 { return c.userID }
+
+func (c *tcpConn) shutdown() {
+	c.once.Do(func() {
+		close(c.done)
+		c.nc.Close()
+	})
+}
+
+func (c *tcpConn) enqueue(data []byte) {
+	select {
+	case c.send <- data:
+	case <-c.done:
+	default:
+		c.shutdown()
+	}
+}
+
+func (c *tcpConn) enqueueJSON(v any) {
+	if data, err := json.Marshal(v); err == nil {
+		c.enqueue(data)
+	}
+}
+
+func (c *tcpConn) writeFrame(head any, payload []byte) error {
+	headJSON, err := json.Marshal(head)
+	if err != nil {
+		return err
+	}
+	total := 4 + len(headJSON) + len(payload)
+	buf := make([]byte, 0, 4+total)
+	var tmp [4]byte
+	binary.BigEndian.PutUint32(tmp[:], uint32(total))
+	buf = append(buf, tmp[:]...)
+	binary.BigEndian.PutUint32(tmp[:], uint32(len(headJSON)))
+	buf = append(buf, tmp[:]...)
+	buf = append(buf, headJSON...)
+	buf = append(buf, payload...)
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	c.nc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	_, err = c.nc.Write(buf)
+	return err
+}
+
+func (c *tcpConn) writePump() {
+	for {
+		select {
+		case data := <-c.send:
+			if err := c.writeFrame(map[string]any{"push": true}, data); err != nil {
+				c.shutdown()
+				return
+			}
+		case <-c.done:
+			return
+		}
+	}
+}
+
+func readTCPFrame(r io.Reader) (head map[string]any, payload []byte, err error) {
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		return nil, nil, err
+	}
+	total := binary.BigEndian.Uint32(lenBuf[:])
+	if total < 4 || total > tcpMaxFrame {
+		return nil, nil, fmt.Errorf("帧长非法: %d", total)
+	}
+	body := make([]byte, total)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, nil, err
+	}
+	headLen := binary.BigEndian.Uint32(body[:4])
+	if int(headLen) > len(body)-4 {
+		return nil, nil, fmt.Errorf("头长非法: %d", headLen)
+	}
+	if err := json.Unmarshal(body[4:4+headLen], &head); err != nil {
+		return nil, nil, err
+	}
+	return head, body[4+headLen:], nil
+}
+
+func (s *Server) handleTCPConn(nc net.Conn, handler http.Handler) {
+	c := &tcpConn{nc: nc, send: make(chan []byte, 64), done: make(chan struct{})}
+	go c.writePump()
+	registered := false
+	defer func() {
+		if registered && s.hub.remove(c) {
+			s.hub.broadcastAll(map[string]any{"t": "presence", "user_id": c.userID, "online": false})
+		}
+		c.shutdown()
+	}()
+	for {
+		nc.SetReadDeadline(time.Now().Add(90 * time.Second))
+		head, payload, err := readTCPFrame(nc)
+		if err != nil {
+			return
+		}
+		if ctl, _ := head["ctl"].(bool); ctl {
+			var m struct {
+				T     string `json:"t"`
+				Token string `json:"token"`
+			}
+			if err := json.Unmarshal(payload, &m); err != nil {
+				continue
+			}
+			if m.T == "auth" {
+				user, ok := s.userByToken(strings.TrimSpace(m.Token))
+				if !ok || user.Banned {
+					c.enqueueJSON(map[string]any{"t": "auth_expired"})
+					return
+				}
+				c.user = user
+				c.userID = user.ID
+				first := s.hub.add(c)
+				registered = true
+				for _, id := range s.hub.onlineUsers() {
+					c.enqueueJSON(map[string]any{"t": "presence", "user_id": id, "online": true})
+				}
+				if first {
+					s.hub.broadcastAll(map[string]any{"t": "presence", "user_id": user.ID, "online": true})
+				}
+				continue
+			}
+			if m.T == "ping" {
+				c.enqueueJSON(map[string]any{"t": "pong"})
+				continue
+			}
+			if c.user == nil {
+				c.enqueueJSON(map[string]any{"t": "error", "error": "未登录"})
+				continue
+			}
+			if !s.handleClientCtl(c, c.user, payload) {
+				return
+			}
+			continue
+		}
+		// 请求帧:内部转发到同一套 HTTP 业务逻辑
+		idf, _ := head["id"].(float64)
+		method, _ := head["method"].(string)
+		path, _ := head["path"].(string)
+		token, _ := head["token"].(string)
+		ct, _ := head["content_type"].(string)
+		if method == "" || path == "" {
+			continue
+		}
+		req, err := http.NewRequest(method, "https://tcp.local"+path, strings.NewReader(string(payload)))
+		if err != nil {
+			continue
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		req.TLS = &tls.ConnectionState{}
+		rec := &tcpRecorder{header: make(http.Header), status: http.StatusOK}
+		handler.ServeHTTP(rec, req)
+		respHead := map[string]any{"id": int64(idf), "status": rec.status, "content_type": rec.header.Get("Content-Type")}
+		if err := c.writeFrame(respHead, rec.body); err != nil {
+			return
+		}
+	}
+}
+
+// tcpRecorder 是最小 http.ResponseWriter(供 TCP 请求帧内部转发)。
+type tcpRecorder struct {
+	header http.Header
+	status int
+	body   []byte
+}
+
+func (r *tcpRecorder) Header() http.Header         { return r.header }
+func (r *tcpRecorder) WriteHeader(status int)      { r.status = status }
+func (r *tcpRecorder) Write(b []byte) (int, error) { r.body = append(r.body, b...); return len(b), nil }
+func (r *tcpRecorder) Flush()                      {}
 
 type peekConn struct {
 	net.Conn

@@ -1,9 +1,9 @@
-// STEEL FRONTLINE(钢铁前线)联机服务端 v3.3.2:单文件、只用 Go 标准库。
+// STEEL FRONTLINE(钢铁前线)联机服务端 v3.3.4:单文件、只用 Go 标准库。
 //
 // 部署目标:Altare(Go 1.25,go run 启动),监听 0.0.0.0:$PORT(缺省 26100)。
 // 协议 v3:WebSocket(RFC 6455 手写实现,见文件后半部分)+ JSON 文本帧。
-// 联机无密码(join 消息不含 password 字段),但必须带滑块验证
-// token(captcha_token,purpose=join,见 /api/captcha);可带 map 选图
+// 联机无密码无滑块(join 消息不含 password/captcha_token 字段,直接放行,
+// 压力繁忙时拒绝);后台 /admin 登录保留滑块(purpose=admin)。可带 map 选图
 // (warehouse/port/mountain/city/desert/snow/jungle 共 7 图):空房间由
 // 首个加入者定图,有人时跟随房间现有地图,welcome 回包带实际 map。
 // 四个模式(extraction 搜打撤 / team5v5 团队竞技 / survival 生存波次 /
@@ -2748,8 +2748,7 @@ const (
 	maxConcurrentConnsIP = 64
 	adminLoginMaxFails   = 5
 	adminLoginLockout    = 15 * time.Minute
-	wsJoinTimeout        = 30 * time.Second // 未 join 连接超时踢掉(captcha 消息刷新此计时)
-	wsCaptchaMaxFrame    = 60000            // WS 滑块挑战单帧上限,超限分两帧发
+	wsJoinTimeout        = 30 * time.Second // 未 join 连接超时踢掉(组队大厅中刷新此计时)
 	wsMsgRatePerSec      = 60.0             // 单连接消息令牌桶补充速率(正常约 10-20/s)
 	wsMsgBurst           = 120.0
 	wsMaxRateViolations  = 300 // 超频累计过多断开
@@ -3070,7 +3069,7 @@ func (g *Game) playerCount() int {
 // 滑块验证码:程序化生成背景图+拼图块,服务端校验位置后发一次性 token。
 //
 // 协议:
-//   GET  /api/captcha?purpose=join|admin
+//   GET  /api/captcha?purpose=admin(仅后台登录;联机无滑块,purpose=join 拒绝)
 //        -> {id, bg_png_b64, piece_png_b64, piece_y, width, height,
 //            piece_width, piece_height}
 //        piece_y 为拼图块上边缘 / 背景高(0..1);缺口 x 不出现在响应里
@@ -3080,22 +3079,10 @@ func (g *Game) playerCount() int {
 //        x 为拼图块左边缘 / 背景宽(0..1),与缺口左边缘归一化坐标比对,
 //        容差 ±0.03。成功 -> {ok:true, token};失败 -> {ok:false, error}。
 //        挑战 2 分钟过期,失败 3 次作废,成功即作废(重放拒绝);
-//        token 一次性、5 分钟过期、绑定 purpose(join/admin 不互通)。
-//   WS 通道(v3.3.2,网页 HTTP 不可靠时游戏客户端走此路,仅 join 用途):
-//        客户端发 {t:"captcha_request",purpose:"join"}
-//          -> {t:"captcha_challenge",id,bg_png_b64,piece_png_b64,...}
-//             (超 wsCaptchaMaxFrame 时分 captcha_challenge_bg +
-//              captcha_challenge_piece 两帧,客户端拼齐再显示)
-//        客户端发 {t:"captcha_verify",captcha_id,x}
-//          -> {t:"captcha_result",ok:true,token} / {ok:false,error}
-//        WS 校验成功即标记本连接 captchaOK,后续 join/组队不再消费
-//        token(token 仍签发,供断线重连回退;join 时若带 token 会烧掉)。
-//        未 join 连接可发 captcha 消息,且每条 captcha 消息刷新
-//        wsJoinTimeout 计时,保证拖动窗口充足。
+//        token 一次性、5 分钟过期、绑定 purpose=admin。
 // ---------------------------------------------------------------------------
 
 const (
-	captchaPurposeJoin  = "join"
 	captchaPurposeAdmin = "admin"
 
 	captchaWidth        = 320
@@ -3340,8 +3327,8 @@ func (s *Server) handleCaptcha(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	purpose := r.URL.Query().Get("purpose")
-	if purpose != captchaPurposeJoin && purpose != captchaPurposeAdmin {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "purpose 须为 join 或 admin"})
+	if purpose != captchaPurposeAdmin {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "purpose 须为 admin"})
 		return
 	}
 	resp, err := s.newCaptchaChallenge(purpose)
@@ -3508,7 +3495,7 @@ type statusResponse struct {
 
 func (s *Server) buildStatus(full bool) statusResponse {
 	resp := statusResponse{
-		OK: true, Server: "STEEL FRONTLINE", Version: "3.3.2",
+		OK: true, Server: "STEEL FRONTLINE", Version: "3.3.4",
 		Protocol: protocolVersion, StartedAt: s.startedAt.Unix(),
 		UptimeSec: int64(time.Since(s.startedAt).Seconds()), Authenticated: full,
 	}
@@ -3789,7 +3776,7 @@ footer{color:var(--muted);text-align:center;font-size:13px;margin-top:20px}
   </div>
   <div class="card">
     <h2>🗺 地图与模式<span class="tag">空房首人定图</span></h2>
-    <div class="pressure-sub" style="font-size:14px">工业仓储 / 港口码头 / 山地哨所 / 城市街区 / 沙漠油田 / 雪原基地 / 丛林村落七张地图；搜打撤 / 团队竞技 / 生存波次 / 大逃杀四种模式。房间为空时由首个加入的玩家选图，房间有人时新玩家跟随房间现有地图。联机无密码，需通过滑块验证；压力评分达到 85 或人数达上限时新玩家会被提示稍后再试。</div>
+    <div class="pressure-sub" style="font-size:14px">工业仓储 / 港口码头 / 山地哨所 / 城市街区 / 沙漠油田 / 雪原基地 / 丛林村落七张地图；搜打撤 / 团队竞技 / 生存波次 / 大逃杀四种模式。房间为空时由首个加入的玩家选图，房间有人时新玩家跟随房间现有地图。联机无密码无滑块；后台登录需滑块验证；压力评分达到 85 或人数达上限时新玩家会被提示稍后再试。</div>
   </div>
 </div>
 
@@ -4222,7 +4209,7 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) bool {
 
 // ---------------------------------------------------------------------------
 // 联机大厅组队(v3.2):创建队伍(6 位队伍码)/凭码加入/准备/队长开局。
-// 流程:客户端先过滑块(purpose=join token 在建/加队时消费一次),之后本连接
+// 流程:联机无滑块,客户端直接建/加队,之后本连接
 // 处于大厅会话;队长 party_start 时全队一起进同一模式房间(welcome+快照
 // party 标识),队伍随即解散。快速匹配 join 流程不变。
 // ---------------------------------------------------------------------------
@@ -4329,7 +4316,7 @@ func (s *Server) newPartyCodeLocked() string {
 	}
 }
 
-// partyCreate 建队:调用方已完成滑块校验。返回队伍与成员。
+// partyCreate 建队:直接建队。返回队伍与成员。
 func (s *Server) partyCreate(c *Conn, name, mode, mapID string) (*party, *partyMember) {
 	s.partyMu.Lock()
 	defer s.partyMu.Unlock()
@@ -4528,35 +4515,32 @@ func (s *Server) partyStart(c *Conn, mode, mapID string) (string, string) {
 // ---------------------------------------------------------------------------
 
 type clientMsg struct {
-	T            string          `json:"t"`
-	Name         string          `json:"name"`
-	Mode         string          `json:"mode"`          // join 模式:extraction|team5v5|survival|battleroyale
-	Map          string          `json:"map"`           // join 请求地图:warehouse|port|mountain|city|desert|snow|jungle(空=warehouse)
-	CaptchaToken string          `json:"captcha_token"` // join 滑块验证码 token(purpose=join,一次性)
-	Purpose      string          `json:"purpose"`       // captcha_request 用途(WS 通道仅 join)
-	CaptchaID    string          `json:"captcha_id"`    // captcha_verify 挑战 id(避开 loot 的 id 字段)
-	Version      int             `json:"version"`       // join 协议版本(v3)
-	Code         string          `json:"code"`          // party_join 队伍码
-	Ready        *bool           `json:"ready"`         // party_ready 准备状态
-	Target       int             `json:"target"`        // party_kick 目标成员 id
-	X            float64         `json:"x"`
-	Y            float64         `json:"y"`
-	Z            float64         `json:"z"`
-	Yaw          float64         `json:"yaw"`
-	Pitch        float64         `json:"pitch"`
-	HP           int             `json:"hp"` // 忽略,以服务端为准
-	OX           float64         `json:"ox"`
-	OY           float64         `json:"oy"`
-	OZ           float64         `json:"oz"`
-	DX           float64         `json:"dx"`
-	DY           float64         `json:"dy"`
-	DZ           float64         `json:"dz"`
-	Dmg          float64         `json:"dmg"`
-	ID           *int            `json:"id"`      // loot 的物资箱 id(指针区分缺省与 0)
-	FoodID       *int            `json:"food_id"` // eat 的食物 id
-	Sprint       *bool           `json:"sprint"`  // state 冲刺标记(缺省按速度推断)
-	Jump         *bool           `json:"jump"`    // state 跳跃标记(缺省按 y 抬升推断)
-	TS           json.RawMessage `json:"ts"`      // ping 时间戳,原样回 pong
+	T       string          `json:"t"`
+	Name    string          `json:"name"`
+	Mode    string          `json:"mode"`    // join 模式:extraction|team5v5|survival|battleroyale
+	Map     string          `json:"map"`     // join 请求地图:warehouse|port|mountain|city|desert|snow|jungle(空=warehouse)
+	Version int             `json:"version"` // join 协议版本(v3)
+	Code    string          `json:"code"`    // party_join 队伍码
+	Ready   *bool           `json:"ready"`   // party_ready 准备状态
+	Target  int             `json:"target"`  // party_kick 目标成员 id
+	X       float64         `json:"x"`
+	Y       float64         `json:"y"`
+	Z       float64         `json:"z"`
+	Yaw     float64         `json:"yaw"`
+	Pitch   float64         `json:"pitch"`
+	HP      int             `json:"hp"` // 忽略,以服务端为准
+	OX      float64         `json:"ox"`
+	OY      float64         `json:"oy"`
+	OZ      float64         `json:"oz"`
+	DX      float64         `json:"dx"`
+	DY      float64         `json:"dy"`
+	DZ      float64         `json:"dz"`
+	Dmg     float64         `json:"dmg"`
+	ID      *int            `json:"id"`      // loot 的物资箱 id(指针区分缺省与 0)
+	FoodID  *int            `json:"food_id"` // eat 的食物 id
+	Sprint  *bool           `json:"sprint"`  // state 冲刺标记(缺省按速度推断)
+	Jump    *bool           `json:"jump"`    // state 跳跃标记(缺省按 y 抬升推断)
+	TS      json.RawMessage `json:"ts"`      // ping 时间戳,原样回 pong
 }
 
 type welcomeMsg struct {
@@ -4586,10 +4570,16 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		log.Printf("ws upgrade 失败 (%s): %v", r.RemoteAddr, err)
 		return
 	}
+	log.Printf("ws 连接建立 (%s)", clientIP(r))
+	defer func() {
+		_, joinedFinal := c.session()
+		log.Printf("ws 连接断开 (%s, joined=%v)", clientIP(r), joinedFinal)
+	}()
 	defer c.shutdown()
 	go c.writePump()
 
 	joinDeadline := time.Now().Add(wsJoinTimeout)
+	prevPartyCode := ""
 	msgTokens := wsMsgBurst
 	lastMsgAt := time.Now()
 	rateViolations, invalidMsgs := 0, 0
@@ -4598,7 +4588,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		if pt := s.partyRemoveMember(c); pt != nil {
 			pt.broadcastState()
 		}
-		if room, joined, _ := c.session(); joined && room != nil {
+		if room, joined := c.session(); joined && room != nil {
 			room.removePlayer(c.playerID)
 		}
 	}()
@@ -4608,64 +4598,6 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			"t": "error", "code": code, "message": message,
 		})
 		_ = c.writeFrame(opText, data)
-	}
-	// sendCaptchaResult 回 WS 滑块校验结果(经发送队列,不关连接)
-	sendCaptchaResult := func(ok bool, token, errMsg string) {
-		m := map[string]any{"t": "captcha_result", "type": "captcha_result", "ok": ok}
-		if token != "" {
-			m["token"] = token
-		}
-		if errMsg != "" {
-			m["error"] = errMsg
-		}
-		data, _ := json.Marshal(m)
-		select {
-		case c.send <- data:
-		case <-c.done:
-		default:
-		}
-	}
-	// sendCaptchaChallenge 下发 WS 滑块挑战:单帧装得下直接发,超限分两帧
-	sendCaptchaChallenge := func(resp map[string]any) {
-		resp["t"] = "captcha_challenge"
-		resp["type"] = "captcha_challenge"
-		data, _ := json.Marshal(resp)
-		if len(data) <= wsCaptchaMaxFrame {
-			select {
-			case c.send <- data:
-			case <-c.done:
-			default:
-			}
-			return
-		}
-		bgMsg := map[string]any{
-			"t": "captcha_challenge_bg", "type": "captcha_challenge_bg",
-			"ok": true, "id": resp["id"], "bg_png_b64": resp["bg_png_b64"],
-			"piece_y": resp["piece_y"], "width": resp["width"],
-			"height": resp["height"], "piece_width": resp["piece_width"],
-			"piece_height": resp["piece_height"],
-		}
-		if gapX, has := resp["gap_x"]; has {
-			bgMsg["gap_x"] = gapX
-		}
-		pieceMsg := map[string]any{
-			"t": "captcha_challenge_piece", "type": "captcha_challenge_piece",
-			"id": resp["id"], "piece_png_b64": resp["piece_png_b64"],
-		}
-		bgData, _ := json.Marshal(bgMsg)
-		pieceData, _ := json.Marshal(pieceMsg)
-		select {
-		case c.send <- bgData:
-		case <-c.done:
-			return
-		default:
-			return
-		}
-		select {
-		case c.send <- pieceData:
-		case <-c.done:
-		default:
-		}
 	}
 
 	for {
@@ -4687,9 +4619,17 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		msgTokens--
 		// 组队开局由队长连接跨连接写入会话,每轮刷新本地视图
-		room, joined, captchaOK := c.session()
-		if !joined && !captchaOK && now.After(joinDeadline) {
-			return // 未 join/未组队超时踢掉(已过大厅滑块的组队会话不受此限)
+		room, joined := c.session()
+		if !joined {
+			partyCodeNow, _ := c.partyRef()
+			if partyCodeNow != "" {
+				joinDeadline = now.Add(wsJoinTimeout) // 组队大厅中不踢
+			} else if prevPartyCode != "" {
+				joinDeadline = now.Add(wsJoinTimeout) // 刚退队/被踢出队伍,给新的 30 秒窗口
+			} else if now.After(joinDeadline) {
+				return // 未 join/未组队超时踢掉
+			}
+			prevPartyCode = partyCodeNow
 		}
 		if opcode != opText {
 			invalidMsgs++
@@ -4707,49 +4647,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		switch msg.T {
-		case "captcha_request":
-			// WS 滑块通道:未 join 连接可拉挑战(仅 join 用途),刷新 join 计时
-			joinDeadline = now.Add(wsJoinTimeout)
-			if joined {
-				continue
-			}
-			if msg.Purpose != "" && msg.Purpose != captchaPurposeJoin {
-				sendCaptchaResult(false, "", "purpose 须为 join")
-				continue
-			}
-			if !s.allowRate("captcha", clientIP(r), 30, 0.5) {
-				sendCaptchaResult(false, "", "验证码请求过于频繁,请稍后再试")
-				continue
-			}
-			resp, err := s.newCaptchaChallenge(captchaPurposeJoin)
-			if err != nil {
-				sendCaptchaResult(false, "", "验证码请求过于频繁,请稍后再试")
-				continue
-			}
-			sendCaptchaChallenge(resp)
-		case "captcha_verify":
-			joinDeadline = now.Add(wsJoinTimeout)
-			if joined {
-				continue
-			}
-			if msg.CaptchaID == "" || msg.X < 0 || msg.X > 1 {
-				sendCaptchaResult(false, "", "验证码参数错误")
-				continue
-			}
-			tok, ok := s.verifyCaptcha(msg.CaptchaID, msg.X)
-			if !ok {
-				sendCaptchaResult(false, "", "验证码不正确或已过期,请重试")
-				continue
-			}
-			// 本连接已过滑块:后续 join/组队直接放行;token 仍回给客户端
-			// 作断线重连回退,join 携带时会烧掉防重放
-			c.setCaptchaOK()
-			sendCaptchaResult(true, tok, "")
 		case "join":
 			if joined {
 				continue
 			}
-			// 联机无密码;必须带 purpose=join 的滑块验证 token;压力达阈值/人数达上限回 busy。
+			// 联机无密码无滑块,直接放行;压力达阈值/人数达上限回 busy。
 			mode, ok := normalizeMode(msg.Mode)
 			if !ok {
 				log.Printf("未知模式 %q,拒绝加入 (%s)", msg.Mode, r.RemoteAddr)
@@ -4762,23 +4664,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				sendError("bad_map", "未知地图")
 				return
 			}
-			// 繁忙先判(不消费验证码 token,客户端稍后可重试同一 token…
-			// 但 token 5 分钟过期,重试间隔长时需重新验证)
+			// 压力繁忙直接拒绝,客户端可稍后重试
 			if pressure := s.currentPressure(s.totalPlayers()); pressure.Busy || !s.canAllocate(mode, 1) {
 				log.Printf("服务器繁忙,拒绝加入 (%s, mode=%s, pressure=%.1f)", r.RemoteAddr, mode, pressure.Score)
 				sendError("busy", "服务器繁忙，请稍后再试")
 				return
 			}
-			if !captchaOK && !s.consumeCaptchaToken(msg.CaptchaToken, captchaPurposeJoin) {
-				log.Printf("验证码无效,拒绝加入 (%s)", r.RemoteAddr)
-				sendError("bad_captcha", "滑块验证无效或已过期，请重新验证")
-				return
-			}
-			if captchaOK && msg.CaptchaToken != "" {
-				// WS 滑块已放行本连接:烧掉随 join 带来的 token 防重放
-				s.consumeCaptchaToken(msg.CaptchaToken, captchaPurposeJoin)
-			}
-			c.setCaptchaOK()
 			// 按负载分配沙盒(同模式已有人的优先,其余最闲,满员扩容)
 			sb, allocated := s.allocateRoom(mode, 1)
 			if allocated == nil {
@@ -4836,27 +4727,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				sendPartyError(c, "bad_map", "未知地图")
 				continue
 			}
-			// 滑块只验一次:建/加队时消费 token,开局不再重复滑
-			if !captchaOK {
-				if msg.T == "party_join" &&
-					!s.allowRate("party_join", clientIP(r), 8, 0.2) {
-					// 队伍码防爆破:同 IP 尝试限频
-					sendPartyError(c, "party_rate", "尝试过于频繁，请稍后再试")
-					continue
-				}
-				if !s.consumeCaptchaToken(msg.CaptchaToken, captchaPurposeJoin) {
-					sendPartyError(c, "bad_captcha", "滑块验证无效或已过期，请重新验证")
-					continue
-				}
-				c.setCaptchaOK()
-			} else if msg.T == "party_join" &&
+			// 联机无滑块:直接建/加队;party_join 限频防队伍码爆破
+			if msg.T == "party_join" &&
 				!s.allowRate("party_join", clientIP(r), 8, 0.2) {
 				sendPartyError(c, "party_rate", "尝试过于频繁，请稍后再试")
 				continue
-			}
-			if captchaOK && msg.CaptchaToken != "" {
-				// WS 滑块已放行本连接:烧掉随组队带来的 token 防重放
-				s.consumeCaptchaToken(msg.CaptchaToken, captchaPurposeJoin)
 			}
 			name := cleanName(msg.Name)
 			if msg.T == "party_create" {
@@ -4892,6 +4767,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case "party_leave":
+			joinDeadline = time.Now().Add(wsJoinTimeout) // 退队后给新的 30 秒窗口
 			if pt := s.partyRemoveMember(c); pt != nil {
 				pt.broadcastState()
 			}
@@ -5014,28 +4890,19 @@ type Conn struct {
 	playerID int
 
 	// 会话状态(组队开局由队长 goroutine 跨连接写入,故加锁):
-	// room/joined 为已进入的对局房间;captchaOK 表示本连接已过滑块
-	// (组队建/加队时消费一次 token,开局不再重复滑);partyCode/memberID
-	// 为大厅队伍归属。
+	// room/joined 为已进入的对局房间;partyCode/memberID 为大厅队伍归属。
 	smu       sync.Mutex
 	room      *Game
 	joined    bool
-	captchaOK bool
 	partyCode string
 	memberID  int
 	sessName  string
 }
 
-func (c *Conn) session() (room *Game, joined, captchaOK bool) {
+func (c *Conn) session() (room *Game, joined bool) {
 	c.smu.Lock()
 	defer c.smu.Unlock()
-	return c.room, c.joined, c.captchaOK
-}
-
-func (c *Conn) setCaptchaOK() {
-	c.smu.Lock()
-	c.captchaOK = true
-	c.smu.Unlock()
+	return c.room, c.joined
 }
 
 func (c *Conn) setInGame(room *Game) {
@@ -5299,7 +5166,7 @@ func main() {
 		MaxHeaderBytes:    16 << 10,
 		// 不设 WriteTimeout:35MB wasm 慢网下载不能被掐断;慢连接由并发上限兜底
 	}
-	log.Printf("STEEL FRONTLINE 服务端 v3.3.2 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,联机无密码+滑块验证,沙盒 %d/%d,繁忙阈值 %.0f)", port, protocolVersion, len(srv.sandboxSnapshot()), maxSandboxes, srv.busyThreshold)
+	log.Printf("STEEL FRONTLINE 服务端 v3.3.4 启动:监听 0.0.0.0:%d (ws 路径 /ws,健康检查 /health,协议 v%d,联机无密码无滑块+后台滑块,沙盒 %d/%d,繁忙阈值 %.0f)", port, protocolVersion, len(srv.sandboxSnapshot()), maxSandboxes, srv.busyThreshold)
 	log.Printf("房间:%s / %s(5v5 先到 %d 分) / %s(波次进攻);地图 warehouse/port/mountain 空房首人定图,snapshot 10Hz;web/ 存在时托管网页版",
 		modeExtraction, modeTeam5v5, targetScore, modeSurvival)
 	log.Fatal(httpServer.ListenAndServe())

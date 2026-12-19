@@ -22,9 +22,9 @@
   "links": [],
   "downloads": {
     "xmb10p": {
-      "version": "1.0.5",
-      "file_name": "downloads/stockpro-1.0.5.canopus",
-      "versionCode": 6,
+      "version": "1.1.0",
+      "file_name": "downloads/stockpro-1.1.0.canopus",
+      "versionCode": 7,
       "canopus": {
         "abi": 2,
         "targets": [

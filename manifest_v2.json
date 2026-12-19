@@ -1,0 +1,37 @@
+{
+  "item": {
+    "id": "stockpro",
+    "restype": "canopus",
+    "name": "腕上股神",
+    "description": "**腕上股神**是一款运行在小米手环 10 Pro 上的完全离线模拟股市小游戏。装进手环就能看 K 线、做多做空、上杠杆、借钱、设股价预警。\n\n- 13 只模拟标的：7 只 A 股、3 只美股、3 只加密货币\n- T+0 交易，支持做多/做空、1～10 倍杠杆、加仓/减半/全平\n- 融资融券、三档借贷、爆仓强平与破产重整\n- 每 15 秒一根 K 线，显示最近 42 根\n- 跌破 3% / 5% / 10% 三档预警，触发通知 + 长震\n- 黑蓝主题 UI，独立桌面入口「腕上股神」\n\n**适用环境**：小米手环 10 Pro，固件 3.101.043，需安装 Canopus 模块管理器。首次启用或升级后重启手环一次，桌面入口和图标才会刷新。\n\n> 纯娱乐模拟：所有标的、价格与指数均为虚构或模拟数据，与真实行情无关，不构成任何投资建议。",
+    "preview": [
+      "media/file_000000006ef082118b5b3c584b690e9a.webp",
+      "media/1797670023445.png",
+      "media/file_00000000a5548211a949a5634b825763.webp",
+      "media/file_000000008ef48211923153f495442cd5.webp"
+    ],
+    "icon": "media/1797670023445.png",
+    "cover": "media/file_00000000a5548211a949a5634b825763.webp",
+    "author": [
+      {
+        "name": "gushaopu",
+        "bindABAccount": true
+      }
+    ]
+  },
+  "links": [],
+  "downloads": {
+    "xmb10p": {
+      "version": "1.0.5",
+      "file_name": "downloads/stockpro-1.0.5.canopus",
+      "versionCode": 6,
+      "canopus": {
+        "abi": 2,
+        "targets": [
+          "xiaomi-band-10-pro-3.101.043"
+        ]
+      }
+    }
+  },
+  "ext": {}
+}
